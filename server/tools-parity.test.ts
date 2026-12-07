@@ -404,6 +404,51 @@ describe("repository management", () => {
 });
 
 describe("repository settings", () => {
+  const planMessage = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+  const branchRules = { operation: "branch_rules", branch: "main" };
+
+  it("reports the exact upstream plan restriction as a typed result without a retry or fallback", async () => {
+    const t = make({}, [{ status: 403, body: { message: planMessage, status: "403" } }]);
+    const result = await t.run("github_repo_config", branchRules);
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(result.text!)).toEqual({
+      status: "plan_unavailable",
+      message: "Branch rules are unavailable for this repository's plan or visibility.",
+    });
+    expect(t.calls).toEqual([{ method: "GET", url: `${R}/rules/branches/main?per_page=30` }]);
+  });
+
+  it("preserves an empty branch rules array", async () => {
+    const t = make({}, [{ body: [] }]);
+    expect(await t.run("github_repo_config", branchRules)).toEqual({ text: "[]" });
+  });
+
+  it.each([
+    { status: 403, body: { message: "Resource not accessible by integration" } },
+    { status: 403, body: { message: `Forbidden. ${planMessage}` } },
+    { status: 403, text: planMessage },
+    { status: 404, body: { message: planMessage } },
+  ])("keeps a nonmatching upstream response as an error (%j)", async (reply) => {
+    const t = make({}, [reply]);
+    const result = await t.run("github_repo_config", branchRules);
+    expect(result).toMatchObject({ isError: true, text: expect.stringContaining(`HTTP ${reply.status}`) });
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("keeps the same upstream 403 as an error for other operations", async () => {
+    const t = make({}, [{ status: 403, body: { message: planMessage } }]);
+    expect(await t.run("github_repo_config", { operation: "branch_protection", branch: "main" }))
+      .toMatchObject({ isError: true, text: expect.stringContaining("HTTP 403") });
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("keeps a proxy denial as an error and does not call GitHub", async () => {
+    const t = make({ allowedOwners: [] });
+    expect(await t.run("github_repo_config", branchRules))
+      .toMatchObject({ isError: true, text: expect.stringContaining("Do not retry") });
+    expect(t.calls).toHaveLength(0);
+  });
+
   it("reads rulesets, protection, environments and deploy keys", async () => {
     const t = make({}, [{ body: [{ id: 1, name: "main", target: "branch", enforcement: "active" }] }, { body: { id: 1, rules: [] } }, { body: [{ type: "pull_request" }] }, { body: { required_status_checks: {} } }, { body: { environments: [{ name: "prod", protection_rules: [{ type: "required_reviewers" }] }] } }, { body: [{ id: 1, title: "ci", read_only: true, key: "ssh-rsa AAA" }] }]);
     expect((await t.run("github_repo_config", { operation: "rulesets" })).text).toContain('"enforcement": "active"');
