@@ -3,6 +3,17 @@ import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ProxyError } from "./proxy";
 import { clip, clipTail, encPath, need, page, pagination, repoField, served, type Call, type Kit } from "./toolkit";
 
+const branchRulesPlanMessage = "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+
+function isBranchRulesPlanRestriction(error: unknown): boolean {
+  if (!(error instanceof ProxyError) || error.kind !== "http" || error.status !== 403 || error.upstreamBody === null) return false;
+  try {
+    return JSON.parse(error.upstreamBody)?.message === branchRulesPlanMessage;
+  } catch {
+    return false;
+  }
+}
+
 /** Releases, workflow runs, labels, repository management and settings. */
 export function repoTools(kit: Kit): AgentToolDefinition[] {
   const { tool, get, write, proxy } = kit;
@@ -227,7 +238,7 @@ export function repoTools(kit: Kit): AgentToolDefinition[] {
 
     tool(
       "github_repo_config",
-      "Repository and organization settings. Read: rulesets, ruleset (ruleset_id), branch_rules (rules that apply to a branch), branch_protection (classic protection of a branch), environments, deploy_keys (titles only), secrets (NAMES only: values are never returned by GitHub), variables (names and values). Write (checked as Manage variables and secrets): set_variable (name, value), delete_variable, delete_secret. Secret values cannot be set here. Use org for organization-level secrets and variables, environment for an environment's.",
+      "Repository and organization settings. Read: rulesets, ruleset (ruleset_id), branch_rules (rules that apply to a branch, or status: plan_unavailable if GitHub requires a plan upgrade or public visibility), branch_protection (classic protection of a branch), environments, deploy_keys (titles only), secrets (NAMES only: values are never returned by GitHub), variables (names and values). Write (checked as Manage variables and secrets): set_variable (name, value), delete_variable, delete_secret. Secret values cannot be set here. Use org for organization-level secrets and variables, environment for an environment's.",
       z.object({
         operation: z.enum(["rulesets", "ruleset", "branch_rules", "branch_protection", "environments", "deploy_keys", "secrets", "variables", "set_variable", "delete_variable", "delete_secret"]),
         repo: repoField,
@@ -282,8 +293,15 @@ export function repoTools(kit: Kit): AgentToolDefinition[] {
           }
           case "ruleset":
             return clip((await get(c, `/repos/${target}/rulesets/${need(i.ruleset_id, "ruleset_id", "ruleset")}`)).data);
-          case "branch_rules":
-            return clip((await get(c, `/repos/${target}/rules/branches/${encPath(need(i.branch, "branch", "branch_rules"))}`, pg)).data);
+          case "branch_rules": {
+            const branch = need(i.branch, "branch", "branch_rules");
+            try {
+              return clip((await get(c, `/repos/${target}/rules/branches/${encPath(branch)}`, pg)).data);
+            } catch (error) {
+              if (!isBranchRulesPlanRestriction(error)) throw error;
+              return clip({ status: "plan_unavailable", message: "Branch rules are unavailable for this repository's plan or visibility." });
+            }
+          }
           case "branch_protection":
             return clip((await get(c, `/repos/${target}/branches/${encPath(need(i.branch, "branch", "branch_protection"))}/protection`)).data);
           case "environments": {

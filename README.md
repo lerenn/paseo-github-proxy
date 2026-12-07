@@ -151,7 +151,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_actions` | Workflows, runs, jobs, the end of job logs, artifacts and caches; re-run, cancel, dispatch, enable, disable, delete. | read or manage_actions, by operation |
 | `github_labels` | List, get, create, edit, delete repository labels. | read or manage_labels, by operation |
 | `github_repo_manage` | Create or fork a repository, edit its description, homepage, topics or default branch, sync a fork. | create_repo, edit_repo or merge, by operation |
-| `github_repo_config` | Rulesets, branch protection, environments, deploy keys, secret names, variables; set or delete variables, delete secrets. | read or manage_variables, by operation |
+| `github_repo_config` | Rulesets, branch protection, environments, deploy keys, secret names, variables; set or delete variables, delete secrets. `branch_rules` returns an array or `{"status":"plan_unavailable","message":"…"}` when GitHub requires a plan upgrade or public visibility. | read or manage_variables, by operation |
 | `github_account` | Users, organizations, members, teams, repositories of an owner, your account and organizations, notifications, mark as read. | read or manage_notifications, by operation |
 | `github_gists` | List, get, create, edit, delete gists. | read or manage_gists, by operation |
 | `github_project` | List and view GitHub Projects (v2), list items; add an item, set a field. | read or manage_project, by operation |
