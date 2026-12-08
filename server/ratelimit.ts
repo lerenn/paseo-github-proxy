@@ -11,11 +11,47 @@ export function formatClock(ms: number): string {
 
 /** Reads GitHub's `x-ratelimit-*` headers. Null when the response carries none. */
 export function parseRateLimit(headers: HeaderLike, now: number): RateLimitView | null {
-  const limit = Number(headers.get("x-ratelimit-limit"));
-  const remaining = Number(headers.get("x-ratelimit-remaining"));
-  const reset = Number(headers.get("x-ratelimit-reset"));
-  if (!headers.get("x-ratelimit-limit") || !Number.isFinite(limit) || !Number.isFinite(remaining) || !Number.isFinite(reset)) return null;
+  const limitHeader = headers.get("x-ratelimit-limit");
+  const remainingHeader = headers.get("x-ratelimit-remaining");
+  const resetHeader = headers.get("x-ratelimit-reset");
+  if (!limitHeader || !remainingHeader || !resetHeader) return null;
+  const limit = Number(limitHeader);
+  const remaining = Number(remainingHeader);
+  const reset = Number(resetHeader);
+  if (!Number.isFinite(limit) || !Number.isFinite(remaining) || !Number.isFinite(reset)) return null;
   return { resource: headers.get("x-ratelimit-resource") ?? "core", limit, remaining, resetAt: reset * 1000, observedAt: now };
+}
+
+/** Serializes upstream searches and paces starts independently for each quota bucket. */
+export class SearchQueue {
+  private readonly tails = new Map<string, Promise<unknown>>();
+  private readonly starts = new Map<string, number>();
+
+  constructor(
+    private readonly clock: () => number,
+    private readonly sleep: (ms: number) => Promise<void>,
+  ) {}
+
+  async run<T>(credential: string, resource: string, send: (pace: () => Promise<void>) => Promise<T>): Promise<T> {
+    const interval = resource === "search" ? 3000 : resource === "code_search" ? 7000 : 0;
+    if (!interval) return send(async () => {});
+    const bucket = `${credential}:${resource}`;
+    const task = (this.tails.get(credential) ?? Promise.resolve()).then(() => send(async () => {
+      const remaining = (this.starts.get(bucket) ?? -Infinity) + interval - this.clock();
+      if (remaining > 0) await this.sleep(remaining);
+    }));
+    const settled = task.then(() => {}, () => {});
+    this.tails.set(credential, settled);
+    try {
+      return await task;
+    } finally {
+      if (this.tails.get(credential) === settled) this.tails.delete(credential);
+    }
+  }
+
+  markStart(credential: string, resource: string): void {
+    if (resource === "search" || resource === "code_search") this.starts.set(`${credential}:${resource}`, this.clock());
+  }
 }
 
 export interface LimitVerdict {
@@ -33,9 +69,9 @@ export function detectLimit(status: number, headers: HeaderLike, body: string, n
   const retryAfter = Number(headers.get("retry-after"));
   if (Number.isFinite(retryAfter) && headers.get("retry-after")) return { limited: true, until: now + retryAfter * 1000, secondary: true };
   const info = parseRateLimit(headers, now);
-  if (info && info.remaining === 0) return { limited: true, until: info.resetAt, secondary: false };
+  if (info && info.remaining === 0 && info.resetAt > now) return { limited: true, until: info.resetAt, secondary: false };
   if (/secondary rate limit|abuse detection/i.test(body)) return { limited: true, until: now + 60_000, secondary: true };
-  if (status === 429) return { limited: true, until: info?.resetAt ?? now + 60_000, secondary: false };
+  if (status === 429) return { limited: true, until: now + 60_000, secondary: false };
   return none;
 }
 
@@ -82,6 +118,7 @@ export class RateLimitTracker {
 
 /** The resource bucket a path counts against. */
 export function resourceOf(path: string): string {
+  if (path === "/search/code") return "code_search";
   if (path.startsWith("/search/")) return "search";
   if (path === "/graphql") return "graphql";
   return "core";
