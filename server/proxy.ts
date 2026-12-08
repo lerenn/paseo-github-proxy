@@ -9,7 +9,7 @@ import { cacheKey, isFresh, type CacheEntry, type ResponseCache } from "./cache"
 import { classifyGraphql, classifyRest, type Classified } from "./classify";
 import { canonicalRestPath, parseOwner, parseRepo, PathError } from "./path";
 import { evaluate, ownerAllowed, ownerDenial, type Decision } from "./policy";
-import { detectLimit, limitMessage, parseRateLimit, resourceOf, type RateLimitTracker } from "./ratelimit";
+import { detectLimit, limitMessage, parseRateLimit, resourceOf, SearchQueue, type RateLimitTracker } from "./ratelimit";
 
 export interface CallContext {
   agentId: string;
@@ -58,6 +58,7 @@ export interface ProxyDeps {
   tracker: RateLimitTracker;
   activity: ActivityLog;
   clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   apiBase?: string;
 }
 
@@ -102,9 +103,11 @@ export interface DryRun {
 export class GithubProxy {
   private readonly clock: () => number;
   private readonly base: string;
+  private readonly searches: SearchQueue;
 
   constructor(private readonly deps: ProxyDeps) {
     this.clock = deps.clock ?? Date.now;
+    this.searches = new SearchQueue(this.clock, deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))));
     this.base = deps.apiBase ?? "https://api.github.com";
   }
 
@@ -275,20 +278,21 @@ export class GithubProxy {
       this.record(ctx, p.classified, "denied", { detail: verdict.message, started });
       throw new ProxyError("denied", verdict.message, null, null, { rule: verdict.rule, action: verdict.action });
     }
+    const diagnostics: string[] = [];
     try {
-      const response = await this.fetchThrough(p);
+      const response = await this.fetchThrough(p, (detail) => diagnostics.push(detail));
       const status: ActivityStatus = response.served === "cache" ? "cached" : response.served === "revalidated" ? "revalidated" : "allowed";
       this.record(ctx, p.classified, response.served === "stale" ? "cached" : status, {
         httpStatus: response.status,
         source: response.source,
         app: response.app,
-        detail: response.served === "stale" ? "served stale: rate limited" : "",
+        detail: [response.served === "stale" ? "served stale: rate limited" : "", ...diagnostics].filter(Boolean).join(" · "),
         started,
       });
       return response;
     } catch (error) {
       const e = error instanceof ProxyError ? error : new ProxyError("http", (error as Error).message);
-      this.record(ctx, p.classified, e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: e.message, started });
+      this.record(ctx, p.classified, e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: [e.message, ...diagnostics].join(" · "), started });
       throw e;
     }
   }
@@ -327,7 +331,7 @@ export class GithubProxy {
     return config.fallbackOnRateLimit ? [first, second] : [first];
   }
 
-  private async fetchThrough(p: Prepared): Promise<ProxyResponse> {
+  private async fetchThrough(p: Prepared, reportLimit?: (detail: string) => void): Promise<ProxyResponse> {
     const config = this.deps.config();
     const now = this.clock();
     const creds = this.credentials(p, config);
@@ -366,7 +370,9 @@ export class GithubProxy {
     let lastLimit: { cred: Credential; until: number } | null = null;
     for (const cred of usable) {
       try {
-        const out = await this.send(cred, p, entryOf(cred), keyOf(cred));
+        const out = await this.searches.run(cred.key, p.resource, (pace) =>
+          this.send(cred, p, () => entryOf(cred), keyOf(cred), pace, reportLimit),
+        );
         if (out.kind === "limited") {
           lastLimit = { cred, until: out.until };
           continue;
@@ -389,10 +395,20 @@ export class GithubProxy {
     return { status: entry.status, data: parseBody(entry.body, entry.contentType), served, link: entry.link, etag: entry.etag, contentType: entry.contentType, source, app: cred.app };
   }
 
-  private async send(cred: Credential, p: Prepared, entry: CacheEntry | undefined, key: string): Promise<{ kind: "ok"; response: ProxyResponse } | { kind: "limited"; until: number }> {
+  private async send(cred: Credential, p: Prepared, readEntry: () => CacheEntry | undefined, key: string, pace: () => Promise<void>, reportLimit?: (detail: string) => void): Promise<{ kind: "ok"; response: ProxyResponse } | { kind: "limited"; until: number }> {
     const tokenSource = cred.token!;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const blocked = this.deps.tracker.blockedUntil(cred.key, p.resource);
+      if (blocked !== null) return { kind: "limited", until: blocked };
+      const entry = readEntry();
+      const queuedSearch = p.resource === "search" || p.resource === "code_search";
+      if (queuedSearch && entry && isFresh(entry, this.deps.config().cacheTtlSeconds, this.clock())) {
+        return { kind: "ok", response: this.fromEntry(entry, "cache", null, cred) };
+      }
       const token = await tokenSource.token();
+      await pace();
+      const cooldown = this.deps.tracker.blockedUntil(cred.key, p.resource);
+      if (cooldown !== null) return { kind: "limited", until: cooldown };
       const headers: Record<string, string> = {
         Authorization: `Bearer ${token}`,
         Accept: p.accept ?? "application/vnd.github+json",
@@ -401,10 +417,12 @@ export class GithubProxy {
       };
       if (p.body !== undefined) headers["Content-Type"] = "application/json";
       if (entry?.etag) headers["If-None-Match"] = entry.etag;
+      this.searches.markStart(cred.key, p.resource);
       const res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.body !== undefined ? { body: p.body } : {}) });
       const now = this.clock();
       const text = res.status === 304 ? "" : await res.text();
-      this.deps.tracker.record(cred.key, parseRateLimit(res.headers, now));
+      const reading = parseRateLimit(res.headers, now);
+      this.deps.tracker.record(cred.key, reading && { ...reading, resource: res.headers.get("x-ratelimit-resource") ?? p.resource });
 
       if (res.status === 401 && attempt === 0) {
         tokenSource.invalidate();
@@ -412,7 +430,15 @@ export class GithubProxy {
       }
       const verdict = detectLimit(res.status, res.headers, text, now);
       if (verdict.limited) {
-        this.deps.tracker.block(cred.key, verdict.until);
+        const primary = !verdict.secondary && reading?.remaining === 0 && reading.resetAt === verdict.until;
+        if (!primary) this.deps.tracker.block(cred.key, verdict.until);
+        const reason = primary ? "primary limit" : verdict.secondary ? "secondary limit or Retry-After" : "unspecified throttle";
+        const fields = ["retry-after", "x-ratelimit-resource", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"]
+          .flatMap((name) => {
+            const value = res.headers.get(name);
+            return value === null ? [] : [`${name}=${value.slice(0, 100)}`];
+          });
+        reportLimit?.([`${cred.label} upstream HTTP ${res.status} (${reason}, ${p.resource})`, ...fields].join(" · "));
         return { kind: "limited", until: verdict.until };
       }
       if (res.status === 304 && entry) {

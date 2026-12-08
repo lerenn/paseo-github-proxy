@@ -26,7 +26,7 @@ function setup(configPatch: Partial<Config> = {}, replies: Reply[] = [], apps: A
   const tracker = new RateLimitTracker(() => now);
   const cache = new ResponseCache(null);
   const activity = new ActivityLog(100, () => now);
-  const proxy = new GithubProxy({ config: () => config, gh: token("gh"), apps: { list: () => apps, source: (id) => token("app", id) }, fetch: fetchFn, cache, tracker, activity, clock: () => now });
+  const proxy = new GithubProxy({ sleep: async (ms) => { now += ms; }, config: () => config, gh: token("gh"), apps: { list: () => apps, source: (id) => token("app", id) }, fetch: fetchFn, cache, tracker, activity, clock: () => now });
   return { proxy, config, calls, cache, activity, tracker, advance: (ms: number) => (now += ms), now: () => now };
 }
 
@@ -119,6 +119,35 @@ describe("GithubProxy", () => {
     expect(t.activity.list()[0]!.status).toBe("rate_limited");
   });
 
+  it("paces concurrent searches across agents and separates code search quota", async () => {
+    const t = setup();
+    const search = (path: string, q: string) => t.proxy.rest(
+      { ...ctx, agentId: q }, { method: "GET", path, query: { q: `${q} org:acme` } },
+    );
+    await Promise.all([search("/search/issues", "one"), search("/search/issues", "two")]);
+    expect(t.now()).toBe(1_003_000);
+    await Promise.all([search("/search/code", "three"), search("/search/code", "four")]);
+    expect(t.now()).toBe(1_010_000);
+    expect(t.calls).toHaveLength(4);
+  });
+
+  it("stops queued searches on primary exhaustion and keeps core usable", async () => {
+    const t = setup({}, [{ status: 403, headers: {
+      "x-ratelimit-resource": "search", "x-ratelimit-limit": "30",
+      "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1060",
+    } }]);
+    const search = (q: string) => failure(t.proxy.rest(ctx, {
+      method: "GET", path: "/search/issues", query: { q: `${q} org:acme` },
+    }));
+    const errors = await Promise.all([search("one"), search("two")]);
+    expect(errors.map((error) => error.kind)).toEqual(["rate_limited", "rate_limited"]);
+    expect(t.calls).toHaveLength(1);
+    expect(t.activity.list().map((entry) => entry.detail).join(" ")).toContain("upstream HTTP 403 (primary limit, search)");
+    expect(t.activity.list().map((entry) => entry.detail).join(" ")).toContain("x-ratelimit-reset=1060");
+    await t.proxy.rest(ctx, { method: "GET", path: "/repos/acme/x" });
+    expect(t.calls).toHaveLength(2);
+  });
+
   it("falls back to the other source on a rate limit when the toggle is on", async () => {
     const t = setup({ fallbackOnRateLimit: true }, [
       { status: 429, headers: { "retry-after": "120" }, body: { message: "secondary rate limit" } },
@@ -128,6 +157,7 @@ describe("GithubProxy", () => {
     expect(r).toMatchObject({ source: "app", data: { ok: true } });
     expect(t.calls.map((c) => c.headers.Authorization)).toEqual(["Bearer tok-gh", "Bearer tok-app"]);
     expect(r.app).toBe("App app");
+    expect(t.activity.list()[0]?.detail).toContain("retry-after=120");
     // the limited source is skipped for the next call
     await t.proxy.rest(ctx, { method: "GET", path: "/repos/acme/z" });
     expect(t.calls[2]!.headers.Authorization).toBe("Bearer tok-app");
