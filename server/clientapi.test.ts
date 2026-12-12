@@ -15,7 +15,7 @@ const acme: AppEntry = { id: "acme", organization: "acme", label: "", appId: "11
 
 type Reply = { status: number; headers?: Record<string, string>; body?: unknown };
 
-function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: string; replies?: Reply[]; owners?: string[]; denyRead?: string } = {}) {
+function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: string; replies?: Reply[]; owners?: string[]; denyRead?: string; workflowRepos?: string[] } = {}) {
   let now = 1_000_000;
   const config: Config = { ...defaultConfig(), policy: presetPolicy(opts.preset ?? "read_only", opts.denyRead ? [{ id: "r1", effect: "deny", repos: [opts.denyRead], actions: ["read"], reason: "secret repo" }] : []), allowedOwners: opts.owners ?? ["acme"] };
   const queue = [...(opts.replies ?? [])];
@@ -29,7 +29,7 @@ function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: st
   const token = (): TokenSource => ({ id: "app", configured: () => true, token: async () => "tok-app", invalidate: () => undefined });
   const activity = new ActivityLog(100, () => now);
   const proxy = new GithubProxy({ config: () => config, gh: { ...token(), id: "gh" }, apps: { list: () => [acme], source: () => token() }, fetch: fetchFn, cache: new ResponseCache(null), tracker: new RateLimitTracker(() => now), activity, clock: () => now });
-  const git = new GitCredentials({ proxy, apps: () => [acme], credentials: () => ({ appId: "11", installationId: "77", privateKey }), fetch: fetchFn, clock: () => now });
+  const git = new GitCredentials({ proxy, workflowWriteRepositories: () => opts.workflowRepos ?? [], apps: () => [acme], credentials: () => ({ appId: "11", installationId: "77", privateKey }), fetch: fetchFn, clock: () => now });
   const api = new ClientApi({ proxy, git, token: () => opts.token ?? "", clock: () => now });
   const call = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}, remoteAddress = "127.0.0.1") =>
     api.handle({ method, url, headers: { host: "127.0.0.1:8788", ...headers }, body: Buffer.from(body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)), remoteAddress });
@@ -202,6 +202,33 @@ describe("git credentials", () => {
     const pr = setup({ preset: "pr_workflow", replies: [tokenReply()] });
     const r = await pr.call("POST", "/v1/git-credential", { protocol: "https", host: "github.com", path: "acme/web" });
     expect(JSON.parse(r.body).access).toBe("read");
+  });
+
+  it("requires an explicit workflow scope and an exact repository opt-in", async () => {
+    const t = setup({ preset: "full", workflowRepos: ["acme/web"], replies: [tokenReply("ordinary"), tokenReply("workflow")] });
+    const path = "/v1/git-credential";
+    const attrs = { protocol: "https", host: "github.com", path: "Acme/WEB.git" };
+    const workflow = { ...attrs, access: "workflow-write" };
+    expect(JSON.parse((await t.call("POST", path, attrs)).body).access).toBe("write");
+    expect(JSON.parse((await t.call("POST", path, workflow)).body).access).toBe("workflow-write");
+    expect(JSON.parse(t.calls[0]!.body!).permissions).toEqual({ contents: "write", metadata: "read" });
+    expect(JSON.parse(t.calls[1]!.body!)).toEqual({ repositories: ["WEB"], permissions: { contents: "write", metadata: "read", workflows: "write" } });
+    expect(JSON.parse((await t.call("POST", path, attrs)).body).password).toBe("ordinary");
+    const denied = await t.call("POST", path, { ...workflow, path: "acme/web-extra" });
+    expect(denied.status).toBe(403);
+    expect(JSON.parse(denied.body).message).toContain("workflow writes are not enabled");
+    expect(t.calls).toHaveLength(2);
+  });
+
+  it("enforces the normal policy and reports a missing App workflow grant", async () => {
+    const body = { repository: "acme/web", access: "workflow-write" };
+    const denied = setup({ workflowRepos: ["acme/web"] });
+    expect((await denied.call("POST", "/v1/git/token", body)).status).toBe(403);
+    expect(denied.calls).toHaveLength(0);
+    const upstream = setup({ preset: "full", workflowRepos: ["acme/web"], replies: [{ status: 422 }] });
+    const response = await upstream.call("POST", "/v1/git/token", body);
+    expect(response.status).toBe(502);
+    expect(JSON.parse(response.body).message).toContain("Workflows: Read and write");
   });
 
   it("the old /v1/git/token honors the access asked for, never more than the policy", async () => {

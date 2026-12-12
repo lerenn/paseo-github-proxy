@@ -165,7 +165,7 @@ export class ClientApi {
 
   /** What git sends a credential helper (`protocol`, `host`, `path`): answers github.com repositories only. */
   private async gitCredential(ctx: CallContext, req: ClientRequest): Promise<ClientReply> {
-    let attrs: { protocol?: unknown; host?: unknown; path?: unknown };
+    let attrs: { protocol?: unknown; host?: unknown; path?: unknown; access?: unknown };
     try {
       attrs = JSON.parse(req.body.toString("utf8")) as typeof attrs;
     } catch {
@@ -175,7 +175,8 @@ export class ClientApi {
     if (attrs.protocol !== "https" || String(attrs.host ?? "").toLowerCase() !== "github.com" || !repo) {
       return json(404, { error: "not_served", message: "Only https://github.com/<owner>/<repo> is served (git needs credential.useHttpPath=true)." });
     }
-    return this.issue(ctx, repo.owner, repo.name, undefined);
+    if (attrs.access !== undefined && attrs.access !== "workflow-write") return json(400, { error: "bad_request", message: "access is workflow-write or omitted." });
+    return this.issue(ctx, repo.owner, repo.name, attrs.access);
   }
 
   /** The old proxy's `POST /v1/git/token` {repository, access}. */
@@ -188,8 +189,8 @@ export class ClientApi {
     }
     const repo = typeof input.repository === "string" ? repoFromGitPath(input.repository) : null;
     if (!repo) return json(400, { error: "bad_request", message: "repository must be owner/name." });
-    const access: GitAccess | undefined = input.access === "write" ? "write" : input.access === "read" || input.access === undefined || input.access === "" ? "read" : undefined;
-    if (!access) return json(400, { error: "bad_request", message: "access is read or write." });
+    const access: GitAccess | undefined = input.access === "write" || input.access === "workflow-write" ? input.access : input.access === "read" || input.access === undefined || input.access === "" ? "read" : undefined;
+    if (!access) return json(400, { error: "bad_request", message: "access is read, write, or workflow-write." });
     return this.issue(ctx, repo.owner, repo.name, access);
   }
 

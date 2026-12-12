@@ -22,6 +22,16 @@ describe("git credential helper protocol", () => {
     expect(JSON.parse(init.body)).toEqual({ protocol: "https", host: "github.com", path: "acme/web.git" });
   });
 
+  it("sends a workflow credential request only when explicitly selected", async () => {
+    const fetch = reply(403, { message: "workflow writes are not enabled" });
+    const env = { GH_PROXY_URL: "http://x", GH_PROXY_WORKFLOW_WRITE: "1", GH_PROXY_DEBUG: "1" };
+    const result = await run({ argv: ["get"], stdin: input, env, fetch });
+    const [, init] = fetch.mock.calls[0] as unknown as [string, { body: string }];
+    expect(JSON.parse(init.body).access).toBe("workflow-write");
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("workflow writes are not enabled");
+  });
+
   it("store and erase do nothing; other hosts get no answer without a call", async () => {
     const fetch = reply(200, {});
     expect(await run({ argv: ["store"], stdin: `${input}username=u\npassword=p\n`, env: { GH_PROXY_URL: "http://x" }, fetch })).toEqual({ stdout: "", stderr: "", code: 0 });

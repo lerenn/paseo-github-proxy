@@ -75,6 +75,12 @@ export const isLoopbackAddress = (host: string): boolean => {
   return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h) || h === "::ffff:127.0.0.1";
 };
 
+const workflowWriteRepository = z.string().trim().toLowerCase()
+  .regex(/^[a-z0-9][a-z0-9-]{0,38}\/(?!\.{1,2}$)[a-z0-9._-]{1,100}$/, "Use an exact owner/repository name.");
+
+export const workflowWriteRepositoriesSchema = z.array(workflowWriteRepository)
+  .transform((repos) => [...new Set(repos)]);
+
 export const configSchema = z.object({
   activeSource: z.enum(SOURCES).default("gh"),
   fallbackOnRateLimit: z.boolean().default(false),
@@ -85,6 +91,7 @@ export const configSchema = z.object({
   /** The hard rule: deny permission requests for gh, and curl or wget aimed at GitHub. Off by default. */
   blockRawGithub: z.boolean().default(false),
   webhooks: webhooksSchema.default({ enabled: false, port: 8787, bind: "0.0.0.0" }),
+  workflowWriteRepositories: workflowWriteRepositoriesSchema.default([]),
   clientApi: clientApiSchema.default({ enabled: false, port: 8788, bind: "127.0.0.1", injectEnv: true }),
   policy: policySchema.default({ preset: "full", defaultAllow: [...PRESET_INFO.full.allow], rules: [], actionsVersion: CATALOG_VERSION }),
 });
