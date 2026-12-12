@@ -16,3 +16,14 @@ describe("webhook bind", () => {
     expect(webhookListenerUrl("127.0.0.1", 9000, "/webhook")).toBe("http://127.0.0.1:9000/webhook");
   });
 });
+
+describe("workflow write repository filter", () => {
+  it("defaults to an empty denylist and preserves a populated legacy allowlist", () => {
+    expect(defaultConfig()).toMatchObject({ workflowWriteMode: "denylist", workflowWriteRepositories: [] });
+    expect(configSchema.parse({ workflowWriteRepositories: [] }).workflowWriteMode).toBe("denylist");
+    expect(configSchema.parse({ workflowWriteRepositories: [" Acme/Web ", "acme/web"] }))
+      .toMatchObject({ workflowWriteMode: "allowlist", workflowWriteRepositories: ["acme/web"] });
+    expect(configSchema.parse({ workflowWriteMode: "allowlist", workflowWriteRepositories: [] }).workflowWriteMode).toBe("allowlist");
+    expect(configSchema.parse({ workflowWriteMode: "denylist", workflowWriteRepositories: ["acme/web"] }).workflowWriteMode).toBe("denylist");
+  });
+});

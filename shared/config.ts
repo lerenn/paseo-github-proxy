@@ -91,10 +91,15 @@ export const configSchema = z.object({
   /** The hard rule: deny permission requests for gh, and curl or wget aimed at GitHub. Off by default. */
   blockRawGithub: z.boolean().default(false),
   webhooks: webhooksSchema.default({ enabled: false, port: 8787, bind: "0.0.0.0" }),
+  workflowWriteMode: z.enum(["denylist", "allowlist"]).optional(),
   workflowWriteRepositories: workflowWriteRepositoriesSchema.default([]),
   clientApi: clientApiSchema.default({ enabled: false, port: 8788, bind: "127.0.0.1", injectEnv: true }),
   policy: policySchema.default({ preset: "full", defaultAllow: [...PRESET_INFO.full.allow], rules: [], actionsVersion: CATALOG_VERSION }),
-});
+}).transform((config) => ({
+  ...config,
+  // A populated v0.12.5 list was an explicit allowlist. Preserve its meaning on upgrade.
+  workflowWriteMode: config.workflowWriteMode ?? (config.workflowWriteRepositories.length ? "allowlist" : "denylist"),
+}));
 export type Config = z.infer<typeof configSchema>;
 
 export function defaultConfig(): Config {

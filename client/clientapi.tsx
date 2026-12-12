@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 import { isLoopbackAddress, workflowWriteRepositoriesSchema, type Config } from "../shared/config";
 import { clock, gitLeftAlone } from "./format";
-import { Banner, BannerText, Button, Card, Field, Heading, Muted, Pill, Stat, Toggle, type Theme } from "./ui-kit";
+import { Banner, BannerText, Button, Card, Field, Heading, Muted, Pill, Segmented, Stat, Toggle, type Theme } from "./ui-kit";
 import { useClientApi, type useConfigData } from "./data";
 
 type ConfigData = ReturnType<typeof useConfigData>;
@@ -60,11 +60,14 @@ export function ClientApiCard({ theme, config, data }: { theme: Theme; config: C
           </View>
           {status?.error ? <Banner theme={theme} tone="bad" icon="CircleX"><BannerText theme={theme}>{`The client API could not start: ${status.error}`}</BannerText></Banner> : null}
           <TokenRow theme={theme} api={api} />
-          <Field theme={theme} label="Git workflow write repositories" value={config.workflowWriteRepositories.join(", ")} placeholder="owner/repository" hint="Comma-separated exact repository names. A matching repository can request a workflow credential with GH_PROXY_WORKFLOW_WRITE=1. Leave empty to disable." onCommit={(value) => {
+          <Muted theme={theme}>Git workflow write repository filter</Muted>
+          <Segmented theme={theme} value={config.workflowWriteMode} options={[{ value: "denylist", label: "Denylist" }, { value: "allowlist", label: "Allowlist" }]} onChange={(workflowWriteMode) => data.change((cur) => ({ ...cur, workflowWriteMode }))} />
+          <Field theme={theme} label="Git workflow write repositories" value={config.workflowWriteRepositories.join(", ")} placeholder="owner/repository" hint={config.workflowWriteMode === "denylist" ? "Comma-separated exact repositories to block. An empty list blocks none." : "Comma-separated exact repositories to allow. An empty list allows none."} onCommit={(value) => {
             const repos = workflowWriteRepositoriesSchema.safeParse(value.trim() ? value.split(",") : []);
             setWorkflowRepoError(!repos.success);
             if (repos.success) data.change((cur) => ({ ...cur, workflowWriteRepositories: repos.data }));
           }} />
+          <Muted theme={theme}>Use GH_PROXY_WORKFLOW_WRITE=1 for a push that changes workflow files.</Muted>
           {workflowRepoError ? <Banner theme={theme} tone="bad" icon="CircleX"><BannerText theme={theme}>Enter exact owner/repository names separated by commas.</BannerText></Banner> : null}
           <Toggle theme={theme} value={c.injectEnv} onChange={(v) => set({ injectEnv: v })} label="Set it up in every new agent session" hint="Adds GH_PROXY_URL, GH_PROXY_TOKEN and, when a GitHub App is configured, a git credential helper (git config through GIT_CONFIG_*) to the environment of agents. The plugin helper goes first, so the policy decides whether git gets a read or a write token; your own git credential helpers are kept after it as fallbacks, used when the plugin cannot issue a token. Only sessions opened after you change this (or reload the plugin) are affected." />
           {c.injectEnv && status && !status.helperFound ? <Banner theme={theme} tone="warn" icon="TriangleAlert"><BannerText theme={theme}>The git credential helper could not be written to the plugin data directory{status.helperError ? ` (${status.helperError})` : ""}, so only GH_PROXY_URL and GH_PROXY_TOKEN are set: git push will not use it.</BannerText></Banner> : null}
