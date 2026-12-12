@@ -7,12 +7,13 @@ import { ProxyError, type CallContext } from "./proxy";
 /** A token is reused until this long before it expires. */
 export const TOKEN_MARGIN_MS = 5 * 60_000;
 
-export type GitAccess = "read" | "write";
+export type GitAccess = "read" | "write" | "workflow-write";
 
 /** What each kind of token may do. Metadata is always read; the helper protocol cannot tell a fetch from a push. */
 export const PERMISSIONS: Record<GitAccess, Record<string, string>> = {
   read: { contents: "read", metadata: "read" },
   write: { contents: "write", metadata: "read" },
+  "workflow-write": { contents: "write", metadata: "read", workflows: "write" },
 };
 
 export interface GitToken {
@@ -41,6 +42,7 @@ export interface GitCredDeps {
     authorize(ctx: CallContext, repo: string, actions: Action[], detail?: string): void;
   };
   apps: () => AppEntry[];
+  workflowWriteRepositories?: () => readonly string[];
   credentials: (appId: string) => AppCredentials | null;
   fetch: FetchFn;
   clock?: () => number;
@@ -67,17 +69,18 @@ export class GitCredentials {
 
   /**
    * `access` unset: the policy decides (write when `write_file` and `create_branch` are both allowed for the repo, else
-   * read). `"read"` asks for the read token whatever the policy allows. `"write"` is refused unless the policy allows it.
+   * read). Explicit writes require the write policy. A workflow write also needs an exact repository opt-in.
    */
   async token(ctx: CallContext, owner: string, name: string, access?: GitAccess): Promise<GitToken> {
     if (!isOwnerName(owner) || !isRepoName(name)) throw new ProxyError("denied", `Denied: the repository ${JSON.stringify(`${owner}/${name}`.slice(0, 80))} is not a plain owner/name. Do not retry this call as is.`);
     const repo = `${owner}/${name}`.toLowerCase();
-    const writeVerdict = access === "read" ? null : this.deps.proxy.judgeAction(repo, ["write_file", "create_branch"]);
-    if (access === "write" && !writeVerdict!.allowed) {
-      this.deps.proxy.authorize(ctx, repo, ["write_file", "create_branch"]); // records the denial and throws it
+    const writeActions: Action[] = ["write_file", "create_branch"];
+    const granted = access ?? (this.deps.proxy.judgeAction(repo, writeActions).allowed ? "write" : "read");
+    if (granted === "workflow-write" && !this.deps.workflowWriteRepositories?.().includes(repo)) {
+      throw new ProxyError("denied", `Denied: workflow writes are not enabled for ${repo} in GitHub Proxy → Auth → Client API. Do not retry until the repository is explicitly enabled.`);
     }
-    const granted: GitAccess = writeVerdict?.allowed ? "write" : "read";
-    this.deps.proxy.authorize(ctx, repo, granted === "write" ? ["read", "write_file", "create_branch"] : ["read"], `git ${granted} token`);
+
+    this.deps.proxy.authorize(ctx, repo, granted === "read" ? ["read"] : ["read", ...writeActions], `git ${granted} token`);
 
     const app = resolveApp(this.deps.apps(), owner);
     if (!app) throw new ProxyError("auth", `No GitHub App serves the owner "${owner}". The git credential helper needs a GitHub App (the gh CLI cannot issue scoped tokens). Ask the user to assign the owner to an App, or mark a default App, in GitHub Proxy → Auth.`, 503);
@@ -119,7 +122,7 @@ export class GitCredentials {
     const text = await res.text();
     if (res.status !== 201) {
       const hint =
-        res.status === 422 ? ` The App does not have the permission requested (Contents: ${access === "write" ? "Read and write" : "Read-only"}); ask the user to grant it in the App settings and accept it on the installation.`
+        res.status === 422 ? ` The App does not have the permission requested (Contents: ${access === "read" ? "Read-only" : "Read and write"}${access === "workflow-write" ? "; Workflows: Read and write" : ""}); ask the user to grant it in the App settings and accept it on the installation.`
         : res.status === 404 ? " The App is not installed on that repository, or the repository does not exist."
         : "";
       throw new ProxyError("http", `GitHub refused to issue a ${access} token for ${name} (HTTP ${res.status}).${hint} Do not retry as is.`, res.status === 422 || res.status === 404 ? 502 : res.status);

@@ -40,7 +40,7 @@ export async function run({ argv, stdin, env, fetch: fetchFn = globalThis.fetch,
     res = await fetchFn(`${base}/v1/git-credential`, {
       method: "POST",
       headers: { "content-type": "application/json", ...(env.GH_PROXY_TOKEN ? { authorization: `Bearer ${env.GH_PROXY_TOKEN}` } : {}) },
-      body: JSON.stringify({ protocol: attrs.protocol, host: attrs.host, path: attrs.path }),
+      body: JSON.stringify({ protocol: attrs.protocol, host: attrs.host, path: attrs.path, ...(env.GH_PROXY_WORKFLOW_WRITE === "1" ? { access: "workflow-write" } : {}) }),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
