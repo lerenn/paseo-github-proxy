@@ -46,7 +46,7 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
   });
   const webhooks = new WebhookServer(receiver, () => store.webhookSecrets().length, (m) => console.error(`[github-proxy] ${m}`));
 
-  const git = new GitCredentials({ proxy, workflowWriteRepositories: () => store.get().workflowWriteRepositories, apps: () => store.apps(), credentials: (id) => store.appCredentials(id), fetch: fetchFn });
+  const git = new GitCredentials({ proxy, workflowWriteFilter: () => store.get(), apps: () => store.apps(), credentials: (id) => store.appCredentials(id), fetch: fetchFn });
   // The helper is written to the data directory, and only when something will use it (client API and injection on).
   let helper: HelperInstall = { path: null, error: "" };
   const ensureHelper = (): HelperInstall => {

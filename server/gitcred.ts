@@ -1,6 +1,6 @@
 import type { Action } from "../shared/actions";
 import { isOwnerName, isRepoName } from "./path";
-import { resolveApp, type AppEntry } from "../shared/config";
+import { resolveApp, type AppEntry, type Config } from "../shared/config";
 import { AuthError, createAppJwt, type AppCredentials, type FetchFn } from "./auth";
 import { ProxyError, type CallContext } from "./proxy";
 
@@ -42,7 +42,7 @@ export interface GitCredDeps {
     authorize(ctx: CallContext, repo: string, actions: Action[], detail?: string): void;
   };
   apps: () => AppEntry[];
-  workflowWriteRepositories?: () => readonly string[];
+  workflowWriteFilter?: () => Pick<Config, "workflowWriteMode" | "workflowWriteRepositories">;
   credentials: (appId: string) => AppCredentials | null;
   fetch: FetchFn;
   clock?: () => number;
@@ -69,15 +69,20 @@ export class GitCredentials {
 
   /**
    * `access` unset: the policy decides (write when `write_file` and `create_branch` are both allowed for the repo, else
-   * read). Explicit writes require the write policy. A workflow write also needs an exact repository opt-in.
+   * read). Explicit writes require the write policy. A workflow write must also pass the repository filter.
    */
   async token(ctx: CallContext, owner: string, name: string, access?: GitAccess): Promise<GitToken> {
     if (!isOwnerName(owner) || !isRepoName(name)) throw new ProxyError("denied", `Denied: the repository ${JSON.stringify(`${owner}/${name}`.slice(0, 80))} is not a plain owner/name. Do not retry this call as is.`);
     const repo = `${owner}/${name}`.toLowerCase();
     const writeActions: Action[] = ["write_file", "create_branch"];
     const granted = access ?? (this.deps.proxy.judgeAction(repo, writeActions).allowed ? "write" : "read");
-    if (granted === "workflow-write" && !this.deps.workflowWriteRepositories?.().includes(repo)) {
-      throw new ProxyError("denied", `Denied: workflow writes are not enabled for ${repo} in GitHub Proxy → Auth → Client API. Do not retry until the repository is explicitly enabled.`);
+    if (granted === "workflow-write") {
+      const filter = this.deps.workflowWriteFilter?.();
+      const mode = filter?.workflowWriteMode ?? "denylist";
+      const listed = filter?.workflowWriteRepositories.includes(repo) ?? false;
+      if (listed === (mode === "denylist")) {
+        throw new ProxyError("denied", `Denied: the workflow write ${mode} excludes ${repo} in GitHub Proxy → Auth → Client API. Do not retry until the repository filter allows it.`);
+      }
     }
 
     this.deps.proxy.authorize(ctx, repo, granted === "read" ? ["read"] : ["read", ...writeActions], `git ${granted} token`);
