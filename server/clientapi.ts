@@ -3,6 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { isLoopbackAddress, type ClientApiConfig } from "../shared/config";
 import { AuthError } from "./auth";
+import { DEFERRED_START_MAX_BODY, DEFERRED_START_PATH, deferredStartNextPage, deferredStartQuery } from "./deferred-start";
 import { repoFromGitPath, type GitAccess, type GitCredentials } from "./gitcred";
 import { ProxyError, type CallContext, type GithubProxy } from "./proxy";
 
@@ -55,6 +56,7 @@ export interface ClientApiDeps {
   git: Pick<GitCredentials, "token">;
   /** The bearer token, "" when none is set. */
   token: () => string;
+  deferredStartToken?: () => string;
   clock?: () => number;
   log?: (message: string) => void;
 }
@@ -84,7 +86,25 @@ export class ClientApi {
     this.counters.requests++;
     this.lastRequestAt = this.clock();
 
-    const denied = this.authenticate(req);
+    const serviceToken = this.deps.deferredStartToken?.() ?? "";
+    const bearer = /^Bearer\s+(.+)$/i.exec((req.headers.authorization ?? "").trim())?.[1];
+    const isService = !!(serviceToken && bearer && timingSafeEqual(sha(bearer), sha(serviceToken)));
+    if (path === DEFERRED_START_PATH) {
+      if (!serviceToken || serviceToken === this.deps.token()) return json(503, { error: "service_unavailable" });
+      if (!req.remoteAddress || !isLoopbackAddress(req.remoteAddress) || req.headers.origin !== undefined) {
+        this.counters.unauthorized++;
+        return json(403, { error: "local_service_only" });
+      }
+      if (!isService) {
+        this.counters.unauthorized++;
+        return json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" });
+      }
+      if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
+      if (query || req.body.length > DEFERRED_START_MAX_BODY) return json(400, { error: "bad_request" });
+      return this.deferredStart(req);
+    }
+
+    const denied = isService ? json(401, { error: "unauthorized" }) : this.authenticate(req);
     if (denied) {
       this.counters.unauthorized++;
       return denied;
@@ -99,6 +119,28 @@ export class ClientApi {
       if (path.startsWith("/v1/watch/")) return json(501, { error: "unsupported", message: "Server-sent events are not offered by the plugin. Poll, or use github_subscribe." });
       return json(404, { error: "route_not_found" });
     } catch (error) {
+      return this.fail(error);
+    }
+  }
+
+  private async deferredStart(req: ClientRequest): Promise<ClientReply> {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(req.body.toString("utf8"));
+    } catch {
+      return json(400, { error: "bad_request", message: "Expected a JSON body with path and optional params." });
+    }
+    const input = deferredStartQuery(payload);
+    if (!input) return json(400, { error: "bad_request", message: "Unsupported dependency read or invalid query parameters." });
+    const ctx = { agentId: "service:playbooks-deferred-start", agentTitle: "Playbooks deferred start", tool: "github_api" };
+    try {
+      const response = await this.deps.proxy.rest(ctx, { method: "GET", ...input });
+      const nextPage = typeof input.query.page === "number" ? deferredStartNextPage(response.link, input.query.page) : null;
+      return json(200, { data: response.data, nextPage }, { "cache-control": "no-store" });
+    } catch (error) {
+      if (error instanceof ProxyError && error.kind === "http") {
+        return json(error.status && error.status >= 400 ? error.status : 502, { error: "github_error", message: error.message });
+      }
       return this.fail(error);
     }
   }

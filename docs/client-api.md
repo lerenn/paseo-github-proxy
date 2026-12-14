@@ -82,3 +82,37 @@ The helper list is **not reset**, so the helpers the machine already has (`gh au
 | `POST /v1/git/token` write only for `GIT_WRITE_CLIENTS`; token `contents`, `pull_requests`, `workflows` write | Write decided by the policy (`write_file` and `create_branch`); token has `contents` write and `metadata` read only. |
 | `/metrics`, NATS, Valkey | None. The Auth tab and Overview show state; the webhook receiver is a separate listener. |
 | Read cache with its own datasets and refresh | The plugin's ETag cache with TTL, invalidated by verified webhook events. |
+
+## Playbooks deferred-start service
+
+Enable **Auth → Client API**, keeping the listener on loopback. Provision a distinct
+random base64url bearer of 32–128 characters (for example 32 random bytes encoded
+as unpadded base64url). On the daemon host, place `{"token":"..."}` in
+`plugin-data/lerenn/paseo-github-proxy/deferred-start-broker.json`, owned by the
+daemon user with mode `0600`. Keep the consumer's matching credential in its
+operator-managed configuration and out of agent environments, workspace files,
+logs, and playbook inputs. Configure a separate Client API bearer to require
+authentication on the general-purpose routes. Remove the service file to turn
+off access, or replace it atomically to rotate the secret.
+
+The workspace-free consumer calls `POST http://127.0.0.1:8788/v1/services/deferred-start/github_api`
+using the configured Client API port, `Authorization: Bearer <service bearer>`,
+and the JSON body `{"path":"/repos/OWNER/REPO/pulls/42"}`. The service always forwards
+a GET through the existing GitHub Proxy policy, credentials, rate limits and cache.
+Activity lists `service:playbooks-deferred-start` as the caller.
+
+| Path under `/repos/OWNER/REPO` | `params` |
+| --- | --- |
+| `/pulls/NUMBER` | None |
+| `/pulls/NUMBER/files` | Optional `page`, `per_page` |
+| `/contents/FILE` | Required `ref`, a full commit SHA. Paths may use nested segments with ASCII letters, numbers, `_`, `-`, and `.`. |
+| `/commits/SHA/pulls` | Commit SHA in the path (7–40 hex characters, or full SHA-256). Optional `page`, `per_page`. |
+| `/actions/workflows/WORKFLOW/runs` | Workflow filename or numeric ID. Required `head_sha`, a full commit SHA. Push events only. Optional `page`, `per_page`. |
+
+On success the service returns `{"data": ...,"nextPage": null}`. On paginated
+routes pass each returned numeric `nextPage` back as `params.page` on the same
+request. The page size defaults to 100. GitHub API collection limits still apply.
+If a requisite collection is incomplete, the consumer should leave the check
+pending. A response with `error: "policy_denied"` is a policy refusal.
+`upstream_auth`, `rate_limited`, `github_error`, and `service_unavailable` are
+separate failures. Treat missing evidence and transient read failures as pending.
