@@ -5,6 +5,7 @@ import { ActivityLog } from "./activity";
 import type { FetchFn, TokenSource } from "./auth";
 import { ResponseCache } from "./cache";
 import { ClientApi, ClientApiServer, clientApiUrl, clientEnv, gitCredentialsAvailable, NO_TOKEN_PLACEHOLDER } from "./clientapi";
+import { DEFERRED_START_PATH } from "./deferred-start";
 import { GitCredentials } from "./gitcred";
 import { GithubProxy } from "./proxy";
 import { RateLimitTracker } from "./ratelimit";
@@ -15,9 +16,9 @@ const acme: AppEntry = { id: "acme", organization: "acme", label: "", appId: "11
 
 type Reply = { status: number; headers?: Record<string, string>; body?: unknown };
 
-function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: string; replies?: Reply[]; owners?: string[]; denyRead?: string; workflowRepos?: string[]; workflowMode?: Config["workflowWriteMode"] } = {}) {
+function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: string; serviceToken?: string; replies?: Reply[]; owners?: string[]; denyRead?: string; workflowRepos?: string[]; workflowMode?: Config["workflowWriteMode"] } = {}) {
   let now = 1_000_000;
-  const config: Config = { ...defaultConfig(), policy: presetPolicy(opts.preset ?? "read_only", opts.denyRead ? [{ id: "r1", effect: "deny", repos: [opts.denyRead], actions: ["read"], reason: "secret repo" }] : []), allowedOwners: opts.owners ?? ["acme"] };
+  const config: Config = { ...defaultConfig(), policy: presetPolicy(opts.preset ?? "read_only", opts.denyRead ? [{ id: "r1", effect: "deny", repos: [opts.denyRead], actions: ["read", "generic_api_read"], reason: "secret repo" }] : []), allowedOwners: opts.owners ?? ["acme"] };
   const queue = [...(opts.replies ?? [])];
   const calls: { url: string; method: string; headers: Record<string, string>; body?: string }[] = [];
   const fetchFn: FetchFn = vi.fn(async (url, init) => {
@@ -30,7 +31,7 @@ function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: st
   const activity = new ActivityLog(100, () => now);
   const proxy = new GithubProxy({ config: () => config, gh: { ...token(), id: "gh" }, apps: { list: () => [acme], source: () => token() }, fetch: fetchFn, cache: new ResponseCache(null), tracker: new RateLimitTracker(() => now), activity, clock: () => now });
   const git = new GitCredentials({ proxy, workflowWriteFilter: () => ({ workflowWriteMode: opts.workflowMode ?? "denylist", workflowWriteRepositories: opts.workflowRepos ?? [] }), apps: () => [acme], credentials: () => ({ appId: "11", installationId: "77", privateKey }), fetch: fetchFn, clock: () => now });
-  const api = new ClientApi({ proxy, git, token: () => opts.token ?? "", clock: () => now });
+  const api = new ClientApi({ proxy, git, token: () => opts.token ?? "", deferredStartToken: () => opts.serviceToken ?? "", clock: () => now });
   const call = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}, remoteAddress = "127.0.0.1") =>
     api.handle({ method, url, headers: { host: "127.0.0.1:8788", ...headers }, body: Buffer.from(body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)), remoteAddress });
   return { api, call, calls, activity, git, advance: (ms: number) => (now += ms) };
@@ -384,5 +385,96 @@ describe("environment injection", () => {
     expect(Object.keys(env).sort()).toEqual(["GH_PROXY_TOKEN", "GH_PROXY_URL"]);
     expect(env.GH_PROXY_URL).toBe("http://127.0.0.1:8788");
     expect(clientApiUrl({ bind: "::1", port: 9 })).toBe("http://[::1]:9");
+  });
+});
+
+describe("Playbooks deferred-start service", () => {
+  const serviceToken = "deferred_test_bearer_only_used_in_tests";
+  const auth = { authorization: `Bearer ${serviceToken}` };
+  const path = "/repos/acme/web/pulls/42";
+  const sha = "a".repeat(40);
+
+  it("uses the same policy and cache with a fixed identity", async () => {
+    const t = setup({ serviceToken, replies: [{ status: 200, headers: json, body: { number: 42, body: "dependency" } }] });
+    const first = await t.call("POST", DEFERRED_START_PATH, { path }, { ...auth, "x-paseo-agent": "spoofed" });
+    expect(first.status).toBe(200);
+    expect(JSON.parse(first.body)).toEqual({ data: { number: 42, body: "dependency" }, nextPage: null });
+    expect(t.calls[0]).toMatchObject({ method: "GET", url: `https://api.github.com${path}` });
+    expect(t.activity.list()[0]).toMatchObject({ agentId: "service:playbooks-deferred-start", tool: "github_api" });
+    expect(await t.call("POST", DEFERRED_START_PATH, { path }, auth)).toEqual(first);
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("requires opt-in, a dedicated bearer and a loopback peer", async () => {
+    expect((await setup().call("POST", DEFERRED_START_PATH, { path }, auth)).status).toBe(503);
+    const t = setup({ serviceToken });
+    expect((await t.call("POST", DEFERRED_START_PATH, { path })).status).toBe(401);
+    expect((await t.call("POST", DEFERRED_START_PATH, { path }, auth, "192.0.2.1")).status).toBe(403);
+    expect((await t.call("POST", DEFERRED_START_PATH, { path }, { ...auth, origin: "https://example.test" })).status).toBe(403);
+    expect((await t.call("GET", `/v1/rest${path}`, undefined, auth)).status).toBe(401);
+    expect((await t.call("GET", DEFERRED_START_PATH, { path }, auth)).status).toBe(405);
+    expect(t.calls).toHaveLength(0);
+
+    const collision = setup({ serviceToken, token: serviceToken });
+    expect((await collision.call("POST", DEFERRED_START_PATH, { path }, auth)).status).toBe(503);
+    expect((await collision.call("POST", "/v1/git/token", { repository: "acme/web" }, auth)).status).toBe(401);
+    expect(collision.calls).toHaveLength(0);
+  });
+
+  it("allows only dependency reads with endpoint-specific filters", async () => {
+    const t = setup({ serviceToken });
+    for (const payload of [
+      null,
+      { path, method: "DELETE" },
+      { path: "/repos/acme/web/issues/42" },
+      { path: "/repos/acme/web/contents/a/../secret", params: { ref: sha } },
+      { path: "/repos/acme/web/contents/a/%2e%2e/secret", params: { ref: sha } },
+      { path: "/repos/acme/web/contents/modules/main.tf", params: { ref: "main" } },
+      { path: `${path}?page=1` },
+      { path: `${path}/files`, params: { page: 0 } },
+      { path: "/repos/acme/web/actions/workflows/terraform.yml/runs" },
+      { path: "/repos/acme/web/actions/workflows/terraform.yml/runs", params: { head_sha: sha, event: "pull_request" } },
+    ]) {
+      const result = await t.call("POST", DEFERRED_START_PATH, payload, auth);
+      expect(result.status, JSON.stringify(payload)).toBe(400);
+    }
+    expect(t.calls).toHaveLength(0);
+    const valid = [
+      { path: "/repos/acme/web/contents/modules/main.tf", params: { ref: sha } },
+      { path: `/repos/acme/web/commits/${sha.slice(0, 7)}/pulls` },
+      { path: "/repos/acme/web/actions/workflows/terraform.yml/runs", params: { head_sha: sha, per_page: 15 } },
+    ];
+    for (const input of valid) expect((await t.call("POST", DEFERRED_START_PATH, input, auth)).status).toBe(200);
+    expect(t.calls.map((call) => call.url)).toEqual([
+      `https://api.github.com${valid[0]!.path}?ref=${sha}`,
+      `https://api.github.com${valid[1]!.path}?page=1&per_page=100`,
+      `https://api.github.com${valid[2]!.path}?head_sha=${sha}&event=push&page=1&per_page=15`,
+    ]);
+  });
+
+  it("returns a page number without following the upstream link", async () => {
+    const t = setup({ serviceToken, replies: [
+      { status: 200, headers: { ...json, link: '<https://api.github.com/repositories/123/pulls/42/files?page=2>; rel="next"' }, body: [{ filename: "a" }] },
+      { status: 200, headers: json, body: [{ filename: "b" }] },
+    ] });
+    const filesPath = `${path}/files`;
+    const first = await t.call("POST", DEFERRED_START_PATH, { path: filesPath }, auth);
+    expect(JSON.parse(first.body)).toEqual({ data: [{ filename: "a" }], nextPage: 2 });
+    expect(t.calls).toHaveLength(1);
+    const second = await t.call("POST", DEFERRED_START_PATH, { path: filesPath, params: { page: 2 } }, auth);
+    expect(JSON.parse(second.body)).toEqual({ data: [{ filename: "b" }], nextPage: null });
+    expect(t.calls[1]?.url).toBe(`https://api.github.com${filesPath}?page=2&per_page=100`);
+  });
+
+  it("distinguishes policy denial from an upstream failure", async () => {
+    const denied = setup({ serviceToken, denyRead: "acme/web" });
+    const rejected = await denied.call("POST", DEFERRED_START_PATH, { path }, auth);
+    expect(rejected.status).toBe(403);
+    expect(JSON.parse(rejected.body)).toMatchObject({ error: "policy_denied", rule: "rule #1" });
+    expect(denied.calls).toHaveLength(0);
+    const failed = setup({ serviceToken, replies: [{ status: 502, headers: json, body: { message: "Unavailable" } }] });
+    const upstream = await failed.call("POST", DEFERRED_START_PATH, { path }, auth);
+    expect(upstream.status).toBe(502);
+    expect(JSON.parse(upstream.body)).toMatchObject({ error: "github_error" });
   });
 });

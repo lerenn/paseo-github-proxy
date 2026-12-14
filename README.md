@@ -193,3 +193,7 @@ Tests mock GitHub and `gh`; no network and no real credentials are used. See [AG
 - Webhooks need a public URL that you provide. Wake-ups need the plugin to hold a Paseo SDK handle: it takes one from the first session open or screen request after a daemon restart, so an event arriving before that is not delivered to the agent (its subscription is kept).
 - The client API serves the routes `gh` needs, not the old proxy's dataset routes or `/v1/watch`; git write tokens cannot be limited to branches (see docs/client-api.md).
 - Activity and counters are in memory (reset on plugin restart); config and cache persist.
+
+### Workspace-free Playbooks dependency reads
+
+The optional [deferred-start service](docs/client-api.md#playbooks-deferred-start-service) lets an operator-installed check read PR dependency evidence through GitHub Proxy before a workspace exists. It uses a dedicated loopback bearer and the existing GitHub read policy.

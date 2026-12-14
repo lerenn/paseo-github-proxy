@@ -4,6 +4,7 @@ import { AppPool } from "./apps";
 import { GhCliSource, type FetchFn } from "./auth";
 import { ResponseCache } from "./cache";
 import { ClientApi, ClientApiServer, gitCredentialsAvailable } from "./clientapi";
+import { deferredStartToken } from "./deferred-start";
 import { GitCredentials } from "./gitcred";
 import { GitHelperFallbacks } from "./githelpers";
 import { installHelper, type HelperInstall } from "./helper-install";
@@ -55,7 +56,7 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
     return helper;
   };
   const clientApi = new ClientApiServer(
-    new ClientApi({ proxy, git, token: () => store.clientToken(), log: (m) => console.error(`[github-proxy] ${m}`) }),
+    new ClientApi({ proxy, git, token: () => store.clientToken(), deferredStartToken: () => deferredStartToken(dir), log: (m) => console.error(`[github-proxy] ${m}`) }),
     () => !!store.clientToken(),
     () => {
       const { clientApi: c } = store.get();
