@@ -478,7 +478,7 @@ export class GithubProxy {
       }
       return { ...r, active: config.activeSource === r.source, blockedUntil, limits };
     });
-    if (config.allowedOwners.length === 0) warnings.push("No allowed owner yet: every call is refused until you add one in Auth.");
+    if (config.allowedOwners.length === 0) warnings.push("No allowed owner yet: every call is refused until you add one in Policy.");
     return { now, sources, stats: this.deps.activity.stats(this.deps.cache.size), allowedOwnersEmpty: config.allowedOwners.length === 0, warnings };
   }
 }

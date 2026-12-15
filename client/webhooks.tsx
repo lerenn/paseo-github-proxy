@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Text, View } from "react-native";
 import { WEBHOOK_EVENTS, WEBHOOK_PATH, webhookListenerUrl, type AppCredentialsView, type Config } from "../shared/config";
 import { clock } from "./format";
-import { Banner, BannerText, Button, Card, Field, Heading, Muted, Pill, Stat, Toggle, type Theme } from "./ui-kit";
+import { Banner, BannerText, Button, Card, Field, InfoHeading, Muted, Pill, Stat, Toggle, type Theme } from "./ui-kit";
 import { useSubscriptions, useWebhookStatus, type useConfigData } from "./data";
 
 type ConfigData = ReturnType<typeof useConfigData>;
@@ -17,8 +17,8 @@ export function WebhooksCard({ theme, config, apps, data }: { theme: Theme; conf
   const c = status?.counters;
   return (
     <Card theme={theme}>
-      <Heading theme={theme} icon="Webhook" title="Webhooks" hint="Optional. Lets GitHub push events to this plugin, so cached reads are fresh right after a change and agents can ask to be woken by an event (github_subscribe). Off by default: without it everything works as before, on the cache TTL." />
-      <Toggle theme={theme} value={hooks.enabled} onChange={(v) => set({ enabled: v })} label="Receive GitHub webhooks" hint="Starts a small HTTP listener on the daemon machine. Every delivery must carry a valid signature from one of your GitHub Apps (set a webhook secret on each App above)." />
+      <InfoHeading theme={theme} icon="Webhook" title="Webhooks" help="GitHub events refresh cached data and wake subscribed agents. Without webhooks, cached reads expire according to the cache TTL in Policy." />
+      <Toggle theme={theme} value={hooks.enabled} onChange={(v) => set({ enabled: v })} label="Receive GitHub webhooks" hint="Each GitHub App needs a webhook secret to verify deliveries." />
       {hooks.enabled ? (
         <View style={{ gap: 12 }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
@@ -80,16 +80,34 @@ export function WebhookSecretRow({ theme, app, data }: { theme: Theme; app: AppC
 /** The agents' event subscriptions, with unsubscribe. */
 export function EventsCard({ theme }: { theme: Theme }) {
   const { subscriptions, unsubscribe } = useSubscriptions();
+  const [pending, setPending] = useState<string[] | null>(null);
   return (
     <Card theme={theme}>
-      <Heading theme={theme} icon="BellRing" title="Event subscriptions" hint="Agents that asked to be woken by a GitHub event (github_subscribe). They fire only while the webhook listener is on (Auth tab)." />
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        <View style={{ flexGrow: 1, flexBasis: 200 }}>
+          <InfoHeading theme={theme} icon="BellRing" title="Event subscriptions" help="These GitHub events wake subscribed agents while the webhook listener is enabled in Auth." />
+        </View>
+        {subscriptions?.length && !pending ? (
+          <Button theme={theme} kind="danger" icon="Trash2" label="Unsubscribe from all" disabled={unsubscribe.isPending} onPress={() => setPending(subscriptions.map((s) => s.id))} />
+        ) : null}
+      </View>
+      {pending ? (
+        <Banner theme={theme} tone="warn" icon="TriangleAlert">
+          <BannerText theme={theme}>Remove {pending.length} event {pending.length === 1 ? "subscription" : "subscriptions"} across all agents? This includes persistent subscriptions.</BannerText>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Button theme={theme} label="Cancel" disabled={unsubscribe.isPending} onPress={() => setPending(null)} />
+            <Button theme={theme} kind="danger" label="Confirm unsubscribe" busy={unsubscribe.isPending} onPress={() => unsubscribe.mutate(pending, { onSettled: () => setPending(null) })} />
+          </View>
+        </Banner>
+      ) : null}
+      {unsubscribe.error ? <Banner theme={theme} tone="bad" icon="CircleX"><BannerText theme={theme}>Unsubscribe failed. {unsubscribe.error.message}</BannerText></Banner> : null}
       {subscriptions === undefined ? <Muted theme={theme}>Loading…</Muted> : subscriptions.length === 0 ? <Muted theme={theme}>No subscriptions.</Muted> : subscriptions.map((s) => (
         <View key={s.id} style={{ gap: 6, paddingVertical: 10, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{s.repo}{s.number ? ` #${s.number}` : ""}{s.sha ? ` @${s.sha.slice(0, 7)}` : ""}</Text>
             <Pill theme={theme} label={s.persistent ? "Persistent" : "One-shot"} tone={s.persistent ? "info" : "neutral"} />
             <View style={{ flex: 1 }} />
-            <Button theme={theme} kind="danger" icon="Trash2" label="Unsubscribe" onPress={() => unsubscribe.mutate(s.id)} />
+            <Button theme={theme} kind="danger" icon="Trash2" label="Unsubscribe" disabled={!!pending || unsubscribe.isPending} onPress={() => unsubscribe.mutate([s.id])} />
           </View>
           <Muted theme={theme}>{`${s.events.join(", ")}${s.conclusions.length ? ` (${s.conclusions.join(", ")})` : ""} · ${s.agentTitle || s.agentId} · expires ${clock(s.expiresAt)}${s.fired ? ` · fired ${s.fired}x` : ""}`}</Muted>
         </View>

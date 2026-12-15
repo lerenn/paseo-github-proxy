@@ -72,8 +72,8 @@ export function summarize(selected: readonly string[], opts: { none: string; exc
 }
 
 export const SOURCE_OPTIONS: { id: SourceId; title: string; text: string; icon: string }[] = [
-  { id: "gh", title: "Local gh CLI", text: "Your own GitHub login on this machine.", icon: "Terminal" },
-  { id: "app", title: "GitHub Apps", text: "Dedicated App installations, one per owner, each with its own rate limit.", icon: "KeyRound" },
+  { id: "gh", title: "Local gh CLI", text: "The GitHub login on the Paseo daemon machine.", icon: "Terminal" },
+  { id: "app", title: "GitHub Apps", text: "Route requests by owner. Each App has its own rate limit.", icon: "KeyRound" },
 ];
 
 

@@ -81,7 +81,7 @@ export class GitCredentials {
       const mode = filter?.workflowWriteMode ?? "denylist";
       const listed = filter?.workflowWriteRepositories.includes(repo) ?? false;
       if (listed === (mode === "denylist")) {
-        throw new ProxyError("denied", `Denied: the workflow write ${mode} excludes ${repo} in GitHub Proxy → Auth → Client API. Do not retry until the repository filter allows it.`);
+        throw new ProxyError("denied", `Denied: the workflow write ${mode} excludes ${repo} in GitHub Proxy → Policy → Git workflow writes. Do not retry until the repository filter allows it.`);
       }
     }
 

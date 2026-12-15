@@ -90,7 +90,7 @@ export function ownerAllowed(allowed: readonly string[], owner: string): boolean
 
 export function ownerDenial(allowed: readonly string[], owner: string): string {
   if (allowed.filter((o) => o.trim()).length === 0) {
-    return `Denied: no owner is allowed yet. The user must add "${owner || "the owner"}" to Allowed owners in GitHub Proxy → Auth. Do not retry.`;
+    return `Denied: no owner is allowed yet. The user must add "${owner || "the owner"}" to Allowed owners in GitHub Proxy → Policy. Do not retry.`;
   }
-  return `Denied: the owner "${owner}" is not in the allowed owners list (${allowed.join(", ")}). Do not retry; ask the user to add it in GitHub Proxy → Auth.`;
+  return `Denied: the owner "${owner}" is not in the allowed owners list (${allowed.join(", ")}). Do not retry; ask the user to add it in GitHub Proxy → Policy.`;
 }

@@ -48,7 +48,7 @@ Upgrading a policy: an action added after your policy was saved is allowed where
 
 Upgrading: a single App saved by an earlier version becomes one **default** App labelled "GitHub App" on first start, with its key moved to the new secrets layout; nothing needs to be re-entered. Apps saved with a label: if the label is a valid GitHub account name and the App claimed no owner, it becomes the organization; otherwise the label stays as a display name and the owners stay as they were (set the organization when you want it claimed).
 
-### 2. Allow owners (Auth tab)
+### 2. Allow owners (Policy tab)
 
 Open the **Allowed owners** dropdown and check the GitHub users and organizations agents may act on. The list comes from the active source (the gh user and their organizations, or the accounts the Apps are installed on, each App asked in turn); type a name to add one that is not listed. Checking **All owners (`*`)** clears the others. This is a safety net on top of the policy. The default is `*`, which allows every owner; replace it with specific owners to restrict agents. **If you clear the list, every call is refused.**
 
@@ -116,8 +116,8 @@ For tools that are not the `github_*` tools: the `gh` shim of a lab image and `g
 
 - `GET|POST|PATCH|PUT|DELETE /v1/rest/{path...}` and `POST /v1/graphql` (with `X-Proxy-Repo`) run the same pipeline as the tools: owner allowlist, policy, per-owner App, rate limits, cache, activity log. A denial is `403 {"error":"policy_denied","rule":...,"action":...,"message":...}`.
 - `POST /v1/git-credential` answers `https://github.com/<owner>/<repo>` with `x-access-token` and an installation token of the App serving the owner, limited to that repository: read-only unless the policy allows Write file and Create branch there. The helper protocol cannot tell a fetch from a push, so the policy decides.
-- Workflow file pushes require a per-command request with `GH_PROXY_WORKFLOW_WRITE=1 git push`. In **Auth → Client API**, the repository filter defaults to an empty denylist and can be switched to an allowlist. See [Git workflow writes](docs/client-api.md#git-workflow-writes).
-- The git credential helper (`server/git-credential-helper.mjs`, embedded in the plugin and written to its data directory as `git-credential-helper.mjs`) is the git credential helper. With **Set it up in every new agent session** on (default), new sessions get `GH_PROXY_URL`, `GH_PROXY_TOKEN` and, when a GitHub App is configured, the git configuration through `GIT_CONFIG_*`: the plugin helper goes first (so the policy decides read or write) and the machine's own github.com helpers are kept after it as fallbacks. It affects only sessions opened afterwards, and is independent of the soft and hard rules (those are about raw access; this path goes through the policy).
+- Workflow file pushes require a per-command request with `GH_PROXY_WORKFLOW_WRITE=1 git push`. In **Policy → Git workflow writes**, the repository filter defaults to an empty denylist and can be switched to an allowlist. See [Git workflow writes](docs/client-api.md#git-workflow-writes).
+- The git credential helper (`server/git-credential-helper.mjs`, embedded in the plugin and written to its data directory as `git-credential-helper.mjs`) is the git credential helper. With **Use in new agent sessions** on (default), new sessions get `GH_PROXY_URL`, `GH_PROXY_TOKEN` and, when a GitHub App is configured, the git configuration through `GIT_CONFIG_*`: the plugin helper goes first (so the policy decides read or write) and the machine's own github.com helpers are kept after it as fallbacks. It affects only sessions opened afterwards, and is independent of the soft and hard rules (those are about raw access; this path goes through the policy).
 
 Details, the routes, what the lab image needs and what differs from the old Go proxy: [docs/client-api.md](docs/client-api.md).
 

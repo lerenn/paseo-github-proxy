@@ -1,8 +1,7 @@
-import { Icon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import type { Overview, RateLimitView, SourceStatus } from "../shared/state";
 import { clock, countdown, percent, rejectedBreakdown, visibleSources } from "./format";
-import { Banner, BannerText, Bar, Button, Card, EventBars, Heading, Muted, Pill, Sparkline, Stat, useNow, type Theme, type Tone } from "./ui-kit";
+import { Banner, BannerText, Bar, Button, Card, EventBars, Heading, InfoBadge, Muted, Pill, Sparkline, Stat, useNow, type Theme, type Tone } from "./ui-kit";
 
 const sourceLabel = (s: SourceStatus): string => (s.source === "gh" ? "gh CLI" : `GitHub App${s.key === "app:" ? "" : ` "${s.label}"`}`);
 const SOURCE_ICON = { gh: "Terminal", app: "KeyRound" } as const;
@@ -54,7 +53,7 @@ function SourceCard({ theme, source, now }: { theme: Theme; source: SourceStatus
   );
 }
 
-export function OverviewTab({ theme, data, onClearCache, onOpenAuth, fallback }: { theme: Theme; data: Overview | undefined; fallback: boolean; onClearCache(): void; onOpenAuth(): void }) {
+export function OverviewTab({ theme, data, onClearCache, onOpenPolicy, fallback }: { theme: Theme; data: Overview | undefined; fallback: boolean; onClearCache(): void; onOpenPolicy(): void }) {
   const now = useNow();
   if (!data) return <Muted theme={theme}>Loading…</Muted>;
   const exhausted = data.sources.filter((s) => s.blockedUntil !== null);
@@ -77,7 +76,7 @@ export function OverviewTab({ theme, data, onClearCache, onOpenAuth, fallback }:
         <Banner theme={theme} tone="warn" icon="ShieldAlert">
           <BannerText theme={theme} strong>No owner is allowed yet.</BannerText>
           <BannerText theme={theme}>Every call is refused until you list the GitHub users or organizations agents may act on.</BannerText>
-          <View style={{ flexDirection: "row" }}><Button theme={theme} label="Open Auth" icon="ArrowRight" onPress={onOpenAuth} /></View>
+          <View style={{ flexDirection: "row" }}><Button theme={theme} label="Open Policy" icon="ArrowRight" onPress={onOpenPolicy} /></View>
         </Banner>
       ) : null}
 
@@ -127,8 +126,8 @@ export function OverviewTab({ theme, data, onClearCache, onOpenAuth, fallback }:
         <Muted theme={theme}>Webhook events are not shown: turn on the webhook listener in the Auth tab to see them here.</Muted>
       )}
       <View style={{ flexDirection: "row", gap: 6, alignItems: "center" }}>
-        <Icon name="Info" size={12} color={theme.colors.foregroundMuted} />
-        <Muted theme={theme}>Counters since the plugin last started.</Muted>
+        <Muted theme={theme}>Counters</Muted>
+        <InfoBadge theme={theme} title="counters" help="Counters reset when the plugin restarts." />
       </View>
     </View>
   );
