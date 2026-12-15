@@ -1,3 +1,4 @@
+import { ScriptWatches } from "./watch";
 import path from "node:path";
 import { ActivityLog } from "./activity";
 import { AppPool } from "./apps";
@@ -41,6 +42,7 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
     // Invalidation first (reads are fresh as soon as the event is accepted), then the wake-ups.
     onEvent: async (parsed) => {
       cache.invalidateWhere(staleKeyTest(parsed));
+      if (parsed.wake) watches.dispatch(parsed.wake);
       return parsed.wake ? await wake.dispatch(parsed.wake) : 0;
     },
     log: (m) => console.error(`[github-proxy] ${m}`),
@@ -55,8 +57,12 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
     if (c.enabled && c.injectEnv) helper = installHelper(dir);
     return helper;
   };
+  const watches = new ScriptWatches(proxy, () => {
+    const status = webhooks.status();
+    return status.listening && status.appsWithSecret > 0;
+  });
   const clientApi = new ClientApiServer(
-    new ClientApi({ proxy, git, token: () => store.clientToken(), deferredStartToken: () => deferredStartToken(dir), log: (m) => console.error(`[github-proxy] ${m}`) }),
+    new ClientApi({ proxy, git, watches, token: () => store.clientToken(), deferredStartToken: () => deferredStartToken(dir), log: (m) => console.error(`[github-proxy] ${m}`) }),
     () => !!store.clientToken(),
     () => {
       const { clientApi: c } = store.get();

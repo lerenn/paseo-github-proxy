@@ -197,3 +197,7 @@ Tests mock GitHub and `gh`; no network and no real credentials are used. See [AG
 ### Workspace-free Playbooks dependency reads
 
 The optional [deferred-start service](docs/client-api.md#playbooks-deferred-start-service) lets an operator-installed check read PR dependency evidence through GitHub Proxy before a workspace exists. It uses a dedicated loopback bearer and the existing GitHub read policy.
+
+Scripts can [watch GitHub events](docs/client-api.md#script-watches) through
+the client API using a one-shot SSE subscription. This requires the webhook
+listener and the `subscribe_events` permission.
