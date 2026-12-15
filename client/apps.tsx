@@ -6,7 +6,7 @@ import { Pressable, Text, View } from "react-native";
 import { appName, appOwners, isOwnerName, type AppCredentialsView, type Config } from "../shared/config";
 import { appTestRpc } from "../shared/contracts";
 import { appSummary, summarize, toggleOpen } from "./format";
-import { Banner, BannerText, Button, Card, Field, Heading, Muted, MultiSelect, Pill, Toggle, toneColor, type Theme } from "./ui-kit";
+import { Banner, BannerText, Button, Card, Field, Heading, InfoHeading, Muted, MultiSelect, Pill, Toggle, toneColor, type Theme } from "./ui-kit";
 import { WebhookSecretRow } from "./webhooks";
 import { useOwnerChoices, type useConfigData } from "./data";
 
@@ -139,9 +139,7 @@ export function AppsPanel({ theme, apps, config, data }: { theme: Theme; apps: A
   const [open, setOpen] = useState<string[]>([]); // local UI state: every entry starts closed
   return (
     <View style={{ gap: 12 }}>
-      <Muted theme={theme} size={13}>
-        {apps.length === 0 ? "Add a GitHub App and the organization or user it is installed on. Add one App per organization or user." : "Each call uses the App that serves its owner; each App serves its organization (and any extra owners); the default App serves the owners no App claims. Every App has its own rate limit."}
-      </Muted>
+      <InfoHeading theme={theme} icon="KeyRound" title="App installations" help="Each App handles requests for its installation account and any extra owners you assign. The default App handles unassigned owners. Set access limits in Policy." />
       {apps.map((a) => <AppEditor key={a.id} theme={theme} app={a} apps={apps} config={config} data={data} open={open.includes(a.id)} onToggle={() => setOpen((o) => toggleOpen(o, a.id))} onDone={() => setOpen((o) => o.filter((x) => x !== a.id))} />)}
       {adding || apps.length === 0 ? <AppEditor key="new" theme={theme} app={null} apps={apps} config={config} data={data} open onToggle={() => undefined} onDone={() => setAdding(false)} /> : null}
       {!adding && apps.length > 0 ? <View style={{ flexDirection: "row" }}><Button theme={theme} icon="Plus" label="Add a GitHub App" onPress={() => setAdding(true)} /></View> : null}

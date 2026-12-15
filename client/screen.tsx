@@ -8,6 +8,7 @@ import { useActivityData, useConfigData, useOverviewData } from "./data";
 import { githubIcon } from "./icons";
 import { OverviewTab } from "./overview";
 import { PolicyTab } from "./policy";
+import { TooltipScrollView } from "./ui-kit";
 import { EventsCard } from "./webhooks";
 
 export const SCREEN_ID = "github-proxy";
@@ -55,12 +56,12 @@ export function GithubProxyScreen({ theme, layout }: PluginScreenProps) {
           })}
         </ScrollView>
       </View>
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad, paddingBottom: pad * 2, maxWidth: 1100, width: "100%", alignSelf: "center" }}>
-        {tab === "overview" ? <OverviewTab theme={theme} data={overview.data} fallback={config.config?.fallbackOnRateLimit ?? false} onClearCache={() => config.clearData.mutate("cache")} onOpenAuth={() => setTab("auth")} /> : null}
+      <TooltipScrollView theme={theme} style={{ flex: 1 }} contentContainerStyle={{ padding: pad, paddingBottom: pad * 2, maxWidth: 1100, width: "100%", alignSelf: "center" }}>
+        {tab === "overview" ? <OverviewTab theme={theme} data={overview.data} fallback={config.config?.fallbackOnRateLimit ?? false} onClearCache={() => config.clearData.mutate("cache")} onOpenPolicy={() => setTab("policy")} /> : null}
         {tab === "auth" ? <AuthTab theme={theme} data={config} /> : null}
         {tab === "policy" ? <PolicyTab theme={theme} data={config} /> : null}
         {tab === "activity" ? <View style={{ gap: 16 }}><EventsCard theme={theme} /><ActivityTab theme={theme} entries={activity.data?.entries} onClear={() => config.clearData.mutate("activity")} /></View> : null}
-      </ScrollView>
+      </TooltipScrollView>
     </View>
   );
 }

@@ -1,3 +1,4 @@
+import { removeSubscriptions } from "./subscriptions";
 import { useRpc } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -102,7 +103,10 @@ export function useSubscriptions() {
   const client = useQueryClient();
   const key = ["github-proxy", "subscriptions"];
   const query = useQuery({ queryKey: key, queryFn: () => list({}), refetchInterval: POLL_MS * 3 });
-  const unsubscribe = useMutation({ mutationFn: (id: string) => remove({ id }), onSuccess: (data) => client.setQueryData(key, data) });
+  const unsubscribe = useMutation({
+    mutationFn: (ids: string[]) => removeSubscriptions(ids, remove),
+    onSettled: () => client.invalidateQueries({ queryKey: key }),
+  });
   return { subscriptions: query.data?.subscriptions, unsubscribe };
 }
 

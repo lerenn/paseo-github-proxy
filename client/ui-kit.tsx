@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useEffect, useState, type ReactNode } from "react";
-import { Modal, Pressable, ScrollView, Text, View, type DimensionValue, type StyleProp, type ViewStyle } from "react-native";
+import { Icon, ScrollView as PluginScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { createContext, useContext, useMemo, useRef, useEffect, useState, type ReactNode } from "react";
+import { Modal, Pressable, ScrollView, Text, View, type PressableProps, type ScrollViewProps, type DimensionValue, type StyleProp, type ViewStyle } from "react-native";
 import { toggleChecked, withAlpha } from "./format";
 
 export type Theme = PluginTheme;
@@ -48,6 +48,116 @@ export function Card({ theme, children, style, tone }: { theme: Theme; children:
       ]}
     >
       {children}
+    </View>
+  );
+}
+
+export function InfoHeading({ theme, title, icon, help }: { theme: Theme; title: string; icon: string; help: string }) {
+  return (
+    <InfoRow theme={theme} title={title} help={help}>
+      <Heading theme={theme} title={title} icon={icon} />
+    </InfoRow>
+  );
+}
+
+type Tip = { help: string; left: number; width: number; top?: number; bottom?: number };
+const TooltipContext = createContext<{
+  show(anchor: View, help: string, temporary: boolean): void;
+  hide(anchor?: View): void;
+} | null>(null);
+
+// Render outside the scrolling content so help never shifts rows or gets clipped by cards.
+export function TooltipScrollView({ theme, ...props }: ScrollViewProps & { theme: Theme }) {
+  const host = useRef<View>(null);
+  const [tip, setTip] = useState<Tip | null>(null);
+  const controls = useMemo(() => {
+    let active: View | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function hide(anchor?: View) {
+      if (!active || (anchor && active !== anchor)) return;
+      clearTimeout(timer);
+      active = undefined;
+      setTip(null);
+    }
+    function show(anchor: View, help: string, temporary: boolean) {
+      hide();
+      active = anchor;
+      host.current?.measureInWindow((left, top, width, height) => {
+        if (active !== anchor || width <= 16) return;
+        anchor.measureInWindow((x, y, w, h) => {
+          if (active !== anchor) return;
+          const size = Math.min(320, width - 16);
+          const center = x - left + w / 2;
+          const position = y - top < height / 2 ? { top: y - top + h + 4 } : { bottom: height - (y - top) + 4 };
+          setTip({ help, width: size, left: Math.max(8, Math.min(center - size / 2, width - size - 8)), ...position });
+          if (temporary) timer = setTimeout(hide, 6000);
+        });
+      });
+    }
+    return { show, hide };
+  }, []);
+  return (
+    <TooltipContext.Provider value={controls}>
+      <View ref={host} collapsable={false} style={{ flex: 1 }} onLayout={() => controls.hide()}>
+        <PluginScrollView {...props} onScroll={() => controls.hide()} scrollEventThrottle={32} />
+        {tip ? (
+          <View pointerEvents="none" style={{ position: "absolute", top: tip.top, bottom: tip.bottom, left: tip.left, width: tip.width, padding: 12, borderRadius: 10, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface2 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 18 }}>{tip.help}</Text>
+          </View>
+        ) : null}
+      </View>
+    </TooltipContext.Provider>
+  );
+}
+
+export function TooltipPressable({ help, onPress, ...props }: PressableProps & { help: string }) {
+  const controls = useContext(TooltipContext);
+  const ref = useRef<View>(null);
+  const hovering = useRef(false);
+  useEffect(() => {
+    const anchor = ref.current;
+    return () => { if (anchor) controls?.hide(anchor); };
+  }, [controls, help]);
+  function show(temporary = false) {
+    if (ref.current) controls?.show(ref.current, help, temporary);
+  }
+  function hide() {
+    if (ref.current) controls?.hide(ref.current);
+  }
+  return (
+    <Pressable
+      {...props}
+      ref={ref}
+      accessibilityHint={help}
+      onHoverIn={() => { hovering.current = true; show(); }}
+      onHoverOut={() => { hovering.current = false; hide(); }}
+      onFocus={() => show()}
+      onBlur={hide}
+      onPress={onPress ?? (() => { if (!hovering.current) show(true); })}
+      onLongPress={onPress ? () => show(true) : undefined}
+    />
+  );
+}
+
+export function InfoBadge({ theme, title, help }: { theme: Theme; title: string; help: string }) {
+  return (
+    <TooltipPressable
+      help={help}
+      accessibilityRole="button"
+      accessibilityLabel={`About ${title}`}
+      hitSlop={5}
+      style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}
+    >
+      <Icon name="Info" size={18} color={theme.colors.foregroundMuted} />
+    </TooltipPressable>
+  );
+}
+
+export function InfoRow({ theme, title, help, children }: { theme: Theme; title: string; help: string; children: ReactNode }) {
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <View style={{ flex: 1 }}>{children}</View>
+      <InfoBadge theme={theme} title={title} help={help} />
     </View>
   );
 }
