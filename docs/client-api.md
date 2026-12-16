@@ -21,6 +21,7 @@ Safety rules the server enforces, not only the UI:
 | `GET /v1/auth/status` | `{name}`: lets `gh auth status` check the credential. |
 | `POST /v1/git-credential` | `{protocol, host, path}` as git sends them; answers `{username, password, expires_at, repository, access}`. Used by the helper below. |
 | `POST /v1/git/token` | The old proxy's `{repository, access}` request, kept for `gh git-credential`. Answers `{token, password, username, expires_at, repository, access}`. |
+| `POST /v1/watch/events` | One-shot SSE subscription for scripts. See below. |
 | `GET /v1/watch/...` | `501 unsupported` (the shim falls back to its polling interval). |
 | `GET /healthz` | `{"status":"ok"}`, no token needed. |
 
@@ -116,3 +117,25 @@ If a requisite collection is incomplete, the consumer should leave the check
 pending. A response with `error: "policy_denied"` is a policy refusal.
 `upstream_auth`, `rate_limited`, `github_error`, and `service_unavailable` are
 separate failures. Treat missing evidence and transient read failures as pending.
+
+## Script watches
+
+POST JSON to `/v1/watch/events` with the usual client API credentials.
+For example, to wait for a review on pull request 42, send
+
+```json
+{"filters":[{"repo":"owner/project","pr":42,"events":["review_submitted","pr_closed"]}]}
+```
+
+A request accepts 1–100 filters and at most 64 KiB. Each filter needs a
+repository and event names from `github_subscribe`. Optional fields are
+`pr`, `sha`, `branch` and `tag`. Any filter may match. Inside a filter, PR
+and SHA match either identifier. Branch and tag allow a trailing wildcard.
+All repositories must pass the `subscribe_events` policy.
+
+Wait for `data: ready` before checking state. The first matching verified
+event sends `data: wake` and ends the stream. Reconnect before rechecking.
+The server sends heartbeat comments every 15 seconds and releases the watch
+on disconnect or after 15 minutes. A wake contains no webhook data. Retain
+a deadline and poll on disconnect, unavailable webhooks (503), or capacity
+limits (429, 200 open watches). Stop on authentication or policy denial.

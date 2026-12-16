@@ -1,3 +1,7 @@
+import { EventEmitter } from "node:events";
+import type { ServerResponse } from "node:http";
+import { parseEvent } from "./events";
+import { ScriptWatches } from "./watch";
 import { generateKeyPairSync } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defaultConfig, presetPolicy, type AppEntry, type Config } from "../shared/config";
@@ -31,10 +35,11 @@ function setup(opts: { preset?: "read_only" | "pr_workflow" | "full"; token?: st
   const activity = new ActivityLog(100, () => now);
   const proxy = new GithubProxy({ config: () => config, gh: { ...token(), id: "gh" }, apps: { list: () => [acme], source: () => token() }, fetch: fetchFn, cache: new ResponseCache(null), tracker: new RateLimitTracker(() => now), activity, clock: () => now });
   const git = new GitCredentials({ proxy, workflowWriteFilter: () => ({ workflowWriteMode: opts.workflowMode ?? "denylist", workflowWriteRepositories: opts.workflowRepos ?? [] }), apps: () => [acme], credentials: () => ({ appId: "11", installationId: "77", privateKey }), fetch: fetchFn, clock: () => now });
-  const api = new ClientApi({ proxy, git, token: () => opts.token ?? "", deferredStartToken: () => opts.serviceToken ?? "", clock: () => now });
+  const watches = new ScriptWatches(proxy, () => true);
+  const api = new ClientApi({ proxy, git, watches, token: () => opts.token ?? "", deferredStartToken: () => opts.serviceToken ?? "", clock: () => now });
   const call = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}, remoteAddress = "127.0.0.1") =>
     api.handle({ method, url, headers: { host: "127.0.0.1:8788", ...headers }, body: Buffer.from(body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body)), remoteAddress });
-  return { api, call, calls, activity, git, advance: (ms: number) => (now += ms) };
+  return { api, call, calls, activity, git, watches, advance: (ms: number) => (now += ms) };
 }
 const json = { "content-type": "application/json" };
 
@@ -141,7 +146,7 @@ describe("bearer token", () => {
 });
 
 describe("routes", () => {
-  it("does not serve the webhook path or unknown routes, and says watch is unsupported", async () => {
+  it("does not serve the webhook path or unknown routes, and rejects legacy watch URLs", async () => {
     const t = setup();
     expect((await t.call("POST", "/webhook", "{}")).status).toBe(404);
     expect((await t.call("GET", "/v1/repos/acme/web/pulls/1/bundle")).status).toBe(404);
@@ -305,6 +310,22 @@ describe("listeners", () => {
     tokenSet = true;
     await server.apply({ enabled: true, port: 0, bind: "0.0.0.0", injectEnv: true });
     expect(server.status().listening).toBe(true);
+  });
+
+  it("flushes readiness over HTTP before the matching event ends the response", async () => {
+    const t = setup({ preset: "pr_workflow" });
+    const server = new ClientApiServer(t.api, () => false, () => ({ found: true, error: "" }));
+    servers.push(server);
+    await server.apply({ ...defaultConfig().clientApi, enabled: true, port: 0 });
+    const response = await fetch(`http://127.0.0.1:${server.address()}/v1/watch/events`, {
+      method: "POST",
+      body: JSON.stringify({ filters: [{ repo: "acme/web", events: ["push"], branch: "main" }] }),
+    });
+    const reader = response.body!.getReader();
+    expect(Buffer.from((await reader.read()).value!).toString()).toBe("data: ready\n\n");
+    t.watches.dispatch(parseEvent("push", { repository: { full_name: "acme/web" }, ref: "refs/heads/main" })!.wake!);
+    expect(Buffer.from((await reader.read()).value!).toString()).toBe("data: wake\n\n");
+    expect((await reader.read()).done).toBe(true);
   });
 
   it("is off by default, loopback by default, and serves REST over a real socket", async () => {
@@ -476,5 +497,45 @@ describe("Playbooks deferred-start service", () => {
     const upstream = await failed.call("POST", DEFERRED_START_PATH, { path }, auth);
     expect(upstream.status).toBe(502);
     expect(JSON.parse(upstream.body)).toMatchObject({ error: "github_error" });
+  });
+});
+
+describe("script event streams", () => {
+  const path = "/v1/watch/events";
+  const filter = { repo: "Acme/web", events: ["review_submitted"], pr: 7 };
+  const body = { filters: [filter] };
+  const review = (number: number) => parseEvent("pull_request_review", {
+    repository: { full_name: "acme/web" }, action: "submitted", pull_request: { number },
+    review: { body: "private comment", state: "approved" },
+  })!.wake!;
+  const response = () => Object.assign(new EventEmitter(), { write: vi.fn(() => true), end: vi.fn() });
+
+  it("authenticates, validates, and authorizes the entire batch before subscribing", async () => {
+    expect((await setup({ token: "secret" }).call("POST", path, body)).status).toBe(401);
+    expect((await setup().call("POST", path, body)).status).toBe(403);
+    const t = setup({ preset: "pr_workflow" });
+    expect((await t.call("POST", path, { filters: [filter, { ...filter, repo: "other/project" }] })).status).toBe(403);
+    for (const invalid of ["{", {}, { filters: [] }, { filters: [{ ...filter, events: ["bogus"] }] }, { filters: [{ ...filter, pr: -1 }] }]) {
+      expect((await t.call("POST", path, invalid)).status).toBe(400);
+    }
+    expect(t.calls).toEqual([]);
+  });
+
+  it("emits only a ready marker and one matched wake, and forgets disconnected clients", async () => {
+    const t = setup({ preset: "pr_workflow" });
+    const reply = await t.call("POST", path, body);
+    expect(reply.headers["content-type"]).toBe("text/event-stream");
+    const a = response(), b = response();
+    reply.stream!(a as unknown as ServerResponse);
+    reply.stream!(b as unknown as ServerResponse);
+    expect(a.write.mock.calls).toEqual([["data: ready\n\n"]]);
+    b.emit("close");
+    t.watches.dispatch(review(8));
+    expect(a.end).not.toHaveBeenCalled();
+    t.watches.dispatch(review(7));
+    t.watches.dispatch(review(7));
+    expect(a.end.mock.calls).toEqual([["data: wake\n\n"]]);
+    expect(b.end).not.toHaveBeenCalled();
+    expect(t.calls).toEqual([]);
   });
 });

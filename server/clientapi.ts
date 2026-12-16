@@ -1,3 +1,4 @@
+import type { ScriptWatches } from "./watch";
 import { HELPER_KEY } from "./githelpers";
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
@@ -46,12 +47,14 @@ export interface ClientRequest {
 }
 
 export interface ClientReply {
+  stream?: (res: http.ServerResponse) => void;
   status: number;
   headers: Record<string, string>;
   body: string;
 }
 
 export interface ClientApiDeps {
+  watches?: ScriptWatches;
   proxy: Pick<GithubProxy, "rest" | "graphql">;
   git: Pick<GitCredentials, "token">;
   /** The bearer token, "" when none is set. */
@@ -116,7 +119,11 @@ export class ClientApi {
       if (path === "/v1/graphql") return req.method === "POST" ? await this.graphql(ctx, req) : json(405, { error: "method_not_allowed" });
       if (path === "/v1/git-credential") return req.method === "POST" ? await this.gitCredential(ctx, req) : json(405, { error: "method_not_allowed" });
       if (path === "/v1/git/token") return req.method === "POST" ? await this.gitToken(ctx, req) : json(405, { error: "method_not_allowed" });
-      if (path.startsWith("/v1/watch/")) return json(501, { error: "unsupported", message: "Server-sent events are not offered by the plugin. Poll, or use github_subscribe." });
+      if (path === "/v1/watch/events") {
+        if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
+        return this.deps.watches?.open(ctx, req.body) ?? json(503, { error: "webhooks_unavailable" });
+      }
+      if (path.startsWith("/v1/watch/")) return json(501, { error: "unsupported", message: "Use POST /v1/watch/events for script subscriptions." });
       return json(404, { error: "route_not_found" });
     } catch (error) {
       return this.fail(error);
@@ -364,6 +371,10 @@ export class ClientApiServer {
 
   private async serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const reply = (r: ClientReply) => {
+      if (r.stream) {
+        res.writeHead(r.status, r.headers);
+        return r.stream(res);
+      }
       res.writeHead(r.status, { ...r.headers, "content-length": Buffer.byteLength(r.body), connection: "close" });
       res.end(r.status === 304 ? undefined : r.body);
     };
