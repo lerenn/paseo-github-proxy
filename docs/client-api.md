@@ -27,6 +27,12 @@ Safety rules the server enforces, not only the UI:
 
 Errors are JSON. A denial is `403 {"error":"policy_denied","message":"...","rule":"rule #2" or "default policy","action":"merge"}`: the message names the rule or default policy, the action and where to enable it, and says not to retry. A GitHub error is passed through with its own status and body. `429 rate_limited` carries the retry time, `503 upstream_auth` means no App or credential could serve the owner.
 
+### Matching reference prefixes
+
+For [List matching references](https://docs.github.com/en/rest/git/refs#list-matching-references), keep the final slash when it is part of the prefix. For example, `GET /v1/rest/repos/acme/web/git/matching-refs/heads/feature/` selects names under `heads/feature/`. Dropping that slash could also match `heads/featureX`. The two requests use separate cache entries.
+
+This GET route accepts a single final slash after a nonempty prefix. Use literal components made of letters, digits, underscores, hyphens or plus signs, with dots between groups. The usual owner, repository and `generic_api_read` checks apply.
+
 ## Git credentials
 
 **Helper order.** The plugin helper is first and the helpers the machine already had follow it as fallbacks (reset, then ours, then theirs). The policy therefore decides read or write for git wherever an App serves the owner; a helper baked into an image (for example an old `gh` shim that asks for a read token) cannot shadow it. The trade-off: git asks the plugin first, so a token is minted per repository even where the machine's own credentials would have worked. When the plugin cannot issue a token (no App for the owner, policy denial, unreachable) the helper prints nothing and git moves on to the fallbacks. See [ADR 2026-11-24-git-helper-order](adrs/2026-11-24-git-helper-order.md).

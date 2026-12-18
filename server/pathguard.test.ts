@@ -34,7 +34,7 @@ function setup(owners = ["allowed"]) {
   };
   const client = (method: string, url: string, body?: unknown, headers: Record<string, string> = {}) =>
     api.handle({ method, url, headers: { host: "127.0.0.1:8788", ...headers }, body: Buffer.from(body === undefined ? "" : JSON.stringify(body)), remoteAddress: "127.0.0.1" });
-  return { proxy, calls, tool, client, activity: proxy["deps"].activity as ActivityLog };
+  return { proxy, config, calls, tool, client, activity: proxy["deps"].activity as ActivityLog };
 }
 
 const BAD_PATHS: [string, string][] = [
@@ -126,6 +126,73 @@ describe("github_api tool", () => {
       expect(r.isError, repo).toBe(true);
     }
     expect(t.calls).toHaveLength(1);
+  });
+});
+
+describe("matching reference prefixes", () => {
+  const route = "/repos/allowed/web/git/matching-refs";
+  const path = `${route}/heads/feature/`;
+
+  it("preserves the final slash in the request and distinguishes the shorter cache key", async () => {
+    const t = setup();
+    expect(t.proxy.dryRun({ kind: "rest", path })).toMatchObject({ allowed: true, repo: "allowed/web", actions: ["generic_api_read"] });
+    for (const prefix of ["heads/feature", "heads/feature/", "heads/feature/"]) {
+      const result = await t.tool("github_api", { kind: "rest", path: `${route}/${prefix}` });
+      expect(result.isError).toBeUndefined();
+    }
+    expect(t.calls).toEqual([
+      { method: "GET", url: "https://api.github.com/repos/allowed/web/git/matching-refs/heads/feature" },
+      { method: "GET", url: "https://api.github.com/repos/allowed/web/git/matching-refs/heads/feature/" },
+    ]);
+  });
+
+  it("keeps a nested prefix intact before the client query string", async () => {
+    const t = setup();
+    const url = `${route}/tags/releases/v1.2-rc/?per_page=5`;
+    expect((await t.client("GET", `/v1/rest${url}`)).status).toBe(200);
+    expect(t.calls).toEqual([{ method: "GET", url: `https://api.github.com${url}` }]);
+  });
+
+  it("accepts a namespace alone and preserves case and punctuation", async () => {
+    const t = setup();
+    for (const prefix of ["heads/", "heads/Feature_1+build/"]) {
+      const url = `${route}/${prefix}`;
+      expect((await t.tool("github_api", { kind: "rest", method: "GET", path: url })).isError).toBeUndefined();
+      expect(t.calls.at(-1)?.url).toBe(`https://api.github.com${url}`);
+    }
+  });
+
+  it("enforces owner and repository read policy even for a cached prefix", async () => {
+    const t = setup();
+    expect((await t.tool("github_api", { kind: "rest", path })).isError).toBeUndefined();
+    t.config.policy.rules.push({ id: "block", effect: "deny", actions: ["generic_api_read"], repos: ["allowed/web"], reason: "" });
+    const blocked = await t.tool("github_api", { kind: "rest", path });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.text).toMatch(/generic_api_read/);
+    expect((await t.client("GET", `/v1/rest${path.replace("/allowed/", "/other/")}`)).status).toBe(403);
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it.each(["POST", "PUT", "PATCH", "DELETE"])("refuses a trailing slash for %s", async (method) => {
+    const t = setup();
+    expect((await t.tool("github_api", { kind: "rest", method, path })).isError).toBe(true);
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it("requires a GET and a nonempty prefix with unambiguous segments on this route only", async () => {
+    const t = setup(["*"]);
+    expect(t.proxy.dryRun({ kind: "rest", method: "HEAD", path }).allowed).toBe(false);
+    for (const bad of [
+      `${route}/`, `${path}/`, `${route}//heads/`, `${route}/heads//feature/`,
+      `${route}/heads/../`, `${route}/heads/%2e/`, `${route}/heads/a%2Fb/`, `${route}/heads/%255c/`,
+      `${route}/heads/%00/`, `${route}/heads/%zz/`, `${route}/heads/a\\b/`, `${route}/heads/a?b/`,
+      `${route}/heads/a#b/`, `${route}/heads/%61/`, `${route}/heads/a..b/`,
+      path.replace("/allowed/", "/%61llowed/"), path.replace("/web/", "/../"), path.replace("/web/", "/%77eb/"),
+      path.replace("/git/", "/git//"), path.replace("matching-refs", "refs"), path.replace("matching-refs", "matching-refs-extra"),
+    ]) {
+      expect((await t.tool("github_api", { kind: "rest", path: bad })).isError, bad).toBe(true);
+    }
+    expect(t.calls).toHaveLength(0);
   });
 });
 

@@ -70,7 +70,7 @@ function accountWriteActions(method: string, path: string): Action[] {
 /** Classifies a generic REST call: which owner it touches and which actions it needs. */
 export function classifyRest(methodIn: string, pathIn: string, body?: unknown, query = ""): Classified {
   const method = methodIn.toUpperCase();
-  const path = canonicalRestPath(pathIn); // throws PathError: the path that is classified is the path that is sent
+  const path = canonicalRestPath(pathIn, method); // throws PathError: the path that is classified is the path that is sent
   const read = method === "GET" || method === "HEAD";
   const base = (specific: Action[]): Action[] => (read ? ["generic_api_read"] : [...specific, "generic_api_write"]);
 
