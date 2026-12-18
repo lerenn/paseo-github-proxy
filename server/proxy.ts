@@ -121,7 +121,7 @@ export class GithubProxy {
     let classified: Classified;
     try {
       // One string for everything: classification, policy, cache key and fetch. `path` never holds a query string.
-      path = canonicalRestPath(input.path);
+      path = canonicalRestPath(input.path, method);
       const params = new URLSearchParams(input.rawQuery ?? "");
       for (const [k, v] of Object.entries(input.query ?? {})) if (v !== undefined && v !== "") params.set(k, String(v));
       qs = params.toString();

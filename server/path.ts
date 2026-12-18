@@ -41,10 +41,14 @@ export function parseRepo(value: string, label = "the repository"): { full: stri
   return { full: value, owner, name };
 }
 
+// For matching refs, the last slash is part of the prefix: heads/feature/ excludes heads/featureX.
+// Limit this exception to literal, nonempty components. Owner and repository checks still apply below.
+const MATCHING_REFS_PREFIX = /^\/repos\/[^/]+\/[^/]+\/git\/matching-refs\/(?:[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*\/)+$/;
+
 /**
  * Validates a REST path (without its query string) and returns it unchanged.
  *
- * - It starts with one `/`, has no empty segment (`//`, trailing `/`), and holds only printable ASCII.
+ * - It starts with one `/`, holds only printable ASCII and has no empty segment. Only a GET matching-ref prefix may end in `/`.
  * - No `?`, `#` or `\`: the query goes in the separate query parameter.
  * - A segment is never `.` or `..`, raw or percent-encoded, and never decodes to something containing `/`, `\`, a
  *   control character or a further escape of those. Percent-encoding is allowed only in segments after the
@@ -53,7 +57,7 @@ export function parseRepo(value: string, label = "the repository"): { full: stri
  * - The owner and repository segments of /repos/{owner}/{repo}, and the login of /orgs/{org} and /users/{user}, are
  *   raw valid names with no escape at all.
  */
-export function canonicalRestPath(path: string): string {
+export function canonicalRestPath(path: string, method?: string): string {
   if (typeof path !== "string") return refuse("the path", "it is not text");
   if (path === "/") return path;
   // eslint-disable-next-line no-control-regex
@@ -61,6 +65,8 @@ export function canonicalRestPath(path: string): string {
   if (!path.startsWith("/") || path.startsWith("//")) refuse(`the path ${show(path)}`, "it must start with a single / and be a path, not a URL");
   if (/[?#\\]/.test(path)) refuse(`the path ${show(path)}`, "it contains ?, # or a backslash; pass the query string as params");
   const segments = path.slice(1).split("/");
+  // Skip only the final delimiter during validation. Never change the path used for policy, cache or fetch.
+  if (method === "GET" && path.endsWith("/") && MATCHING_REFS_PREFIX.test(path)) segments.pop();
   for (const segment of segments) {
     if (segment === "") refuse(`the path ${show(path)}`, "it has an empty segment (// or a trailing /)");
     if (/%(?![0-9A-Fa-f]{2})/.test(segment)) refuse(`the path ${show(path)}`, "it has a malformed percent escape");

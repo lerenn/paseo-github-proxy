@@ -10,6 +10,8 @@ Order of evaluation for one call:
 
 The path is validated first (see [ADR](adrs/2026-11-26-rest-path-canonicalization.md)): dot segments, encoded dots or slashes, `//`, backslashes, `?` or `#` in the path, control or non-ASCII characters, absolute URLs and malformed owner or repository names are refused, not normalized, so the owner that is checked is the owner that is fetched. Pass the query string in `params`.
 
+A final slash is allowed on `GET /repos/{owner}/{repo}/git/matching-refs/{prefix}/` when it is part of a [plain reference prefix](adrs/2026-12-18-matching-reference-prefixes.md). The proxy preserves that slash in both the cache key and the outgoing URL.
+
 | Request | Actions needed |
 | --- | --- |
 | `GET`, `HEAD`, GraphQL query | `generic_api_read` |
