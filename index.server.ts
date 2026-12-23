@@ -68,7 +68,7 @@ export default function contribute(server: PluginServerContext) {
     return {
       ...request,
       ...(env ? { env: { ...request.env, ...env } } : {}),
-      tools: [...request.tools, ...buildTools({ proxy: rt.proxy, softRule: forbidRawGithub, subscriptions: rt.subscriptions, onContext: (p) => rt.capturePaseo(p) })],
+      tools: [...request.tools, ...buildTools({ proxy: rt.proxy, publisher: { store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now }, softRule: forbidRawGithub, subscriptions: rt.subscriptions, onContext: (p) => rt.capturePaseo(p) })],
       ...(forbidRawGithub && !saved ? { appendSystemPrompt: [...hostAppend(request), SOFT_RULE_PROMPT] } : {}),
     };
   });

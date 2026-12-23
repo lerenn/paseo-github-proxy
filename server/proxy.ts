@@ -4,7 +4,7 @@ import type { ActivityStatus, Overview } from "../shared/state";
 import type { ActivityLog } from "./activity";
 import { appName, appOwners, resolveApp, type AppEntry } from "../shared/config";
 import { appKey, type AppDirectory } from "./apps";
-import { AuthError, chooseSources, type FetchFn, type TokenSource } from "./auth";
+import { AppExchangeError, AuthError, chooseSources, type FetchFn, type TokenSource } from "./auth";
 import { cacheKey, isFresh, type CacheEntry, type ResponseCache } from "./cache";
 import { classifyGraphql, classifyRest, type Classified } from "./classify";
 import { canonicalRestPath, parseOwner, parseRepo, PathError } from "./path";
@@ -62,7 +62,13 @@ export interface ProxyDeps {
   apiBase?: string;
 }
 
+export interface PublicationFence {
+  token(stage: "app-token" | "app-exchange" | "app-response" | null): void;
+  check(): void;
+  dispatch(): void;
+}
 interface Prepared {
+  publication?: PublicationFence;
   method: string;
   url: string;
   body?: string;
@@ -113,7 +119,8 @@ export class GithubProxy {
 
   // ---- public entry points -------------------------------------------------------------------
 
-  async rest(ctx: CallContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string }): Promise<ProxyResponse> {
+  async rest(ctx: CallContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string; publication?: PublicationFence }): Promise<ProxyResponse> {
+    input.publication?.check();
     const method = input.method.toUpperCase();
     let path: string;
     let qs: string;
@@ -134,7 +141,7 @@ export class GithubProxy {
     // A curated tool states what it does; only github_api is classified from the path.
     if (input.actions) classified.actions = input.actions;
     const body = input.body === undefined ? undefined : JSON.stringify(input.body);
-    return this.run(ctx, { method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path), cacheable: method === "GET", owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}), invalidates: invalidationOf(classified.repo, path) });
+    return this.run(ctx, { method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path), cacheable: !input.publication && method === "GET", publication: input.publication, owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}), invalidates: invalidationOf(classified.repo, path) });
   }
 
   /**
@@ -161,6 +168,28 @@ export class GithubProxy {
     }
     const body = JSON.stringify({ query: input.query, ...(input.variables ? { variables: input.variables } : {}) });
     return this.run(ctx, { method: "POST", url: `${this.base}/graphql`, body, classified, resource: "graphql", cacheable: classified.info.operation === "query", owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
+  }
+
+  /** Pin both the explicit owner mapping and the actual token source for the entire operation. */
+  publicationGuard(a: {repo: string; appId: string; installationId: string}, actions: Action[]) {
+    const owner = parseRepo(a.repo).owner.toLowerCase();
+    const resolve = () => {
+      const config = this.deps.config();
+      const apps = this.deps.apps.list().filter(app => appOwners(app).includes(owner));
+      const decision = this.judgeAction(a.repo, actions);
+      if (!decision.allowed) throw new ProxyError("denied", "Publication denied", null, null,
+        { action: decision.action, rule: decision.rule ? "rule #" + (decision.rule.index + 1) : null });
+      const app = apps[0];
+      if (config.activeSource !== "app" || config.fallbackOnRateLimit || apps.length !== 1 ||
+          app.appId !== a.appId || app.installationId !== a.installationId) throw new ProxyError("auth", "App binding unavailable");
+      const source = this.deps.apps.source(app.id);
+      if (source.id !== "app" || source.configured() !== true) throw new ProxyError("auth", "App not configured");
+      return source;
+    };
+    const source = resolve();
+    return () => {
+      if (resolve() !== source) throw new ProxyError("auth", "App changed");
+    };
   }
 
   /** Same checks as a real call, nothing sent to GitHub: for the "test this call" box. */
@@ -291,8 +320,10 @@ export class GithubProxy {
       });
       return response;
     } catch (error) {
-      const e = error instanceof ProxyError ? error : new ProxyError("http", (error as Error).message);
-      this.record(ctx, p.classified, e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: [e.message, ...diagnostics].join(" · "), started });
+      const e = error instanceof ProxyError ? error : p.publication
+        ? new ProxyError("invalid", "Local publication check failed")
+        : new ProxyError("http", (error as Error).message);
+      this.record(ctx, p.classified, e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
       throw e;
     }
   }
@@ -405,7 +436,23 @@ export class GithubProxy {
       if (queuedSearch && entry && isFresh(entry, this.deps.config().cacheTtlSeconds, this.clock())) {
         return { kind: "ok", response: this.fromEntry(entry, "cache", null, cred) };
       }
-      const token = await tokenSource.token();
+      p.publication?.check();
+      let token: string;
+      if (p.publication) {
+        p.publication.token("app-token");
+        try {
+          token = await tokenSource.token(true);
+        } catch (error) {
+          if (error instanceof AppExchangeError) {
+            p.publication.token(error.phase);
+            throw new ProxyError("http", error.timeout ? "Timeout" : "Transport unavailable");
+          }
+          if (error instanceof AuthError || error instanceof ProxyError) throw error;
+          if (error instanceof Error && error.name === "TimeoutError") throw new ProxyError("http", "Timeout");
+          throw new ProxyError("auth", "App token unavailable");
+        }
+        p.publication.token(null);
+      } else token = await tokenSource.token();
       await pace();
       const cooldown = this.deps.tracker.blockedUntil(cred.key, p.resource);
       if (cooldown !== null) return { kind: "limited", until: cooldown };
@@ -418,13 +465,27 @@ export class GithubProxy {
       if (p.body !== undefined) headers["Content-Type"] = "application/json";
       if (entry?.etag) headers["If-None-Match"] = entry.etag;
       this.searches.markStart(cred.key, p.resource);
-      const res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.body !== undefined ? { body: p.body } : {}) });
+      let res: Awaited<ReturnType<FetchFn>>;
+      let text: string;
+      const transport = (error: unknown) => p.publication
+        ? new ProxyError("http", error instanceof Error && error.name === "TimeoutError" ? "Timeout" : "Transport unavailable")
+        : error;
+      if (p.publication) {
+        p.publication.check();
+        p.publication.dispatch();
+        p.publication.check();
+      }
+      try {
+        res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.publication ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
+      } catch (error) { throw transport(error); }
       const now = this.clock();
-      const text = res.status === 304 ? "" : await res.text();
+      try { text = res.status === 304 ? "" : await res.text(); }
+      catch (error) { throw transport(error); }
+      p.publication?.check();
       const reading = parseRateLimit(res.headers, now);
       this.deps.tracker.record(cred.key, reading && { ...reading, resource: res.headers.get("x-ratelimit-resource") ?? p.resource });
 
-      if (res.status === 401 && attempt === 0) {
+      if (!p.publication && res.status === 401 && attempt === 0) {
         tokenSource.invalidate();
         continue;
       }
@@ -445,6 +506,8 @@ export class GithubProxy {
         this.deps.cache.touch(key, now);
         return { kind: "ok", response: this.fromEntry(entry, "revalidated", cred.source, cred) };
       }
+      if (p.publication && (res.status < 200 || res.status >= 300))
+        throw new ProxyError("http", "Publication request rejected", res.status);
       if (res.status >= 400) throw new ProxyError("http", httpMessage(res.status, text), res.status, text);
 
       const contentType = res.headers.get("content-type") ?? "application/json";

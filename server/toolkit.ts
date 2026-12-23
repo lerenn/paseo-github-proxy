@@ -34,6 +34,7 @@ export function repoFromRemote(url: string): string {
 }
 
 export interface ToolsDeps {
+  publisher?: import("./publication").Publisher;
   proxy: GithubProxy;
   /** Appends the "use these tools, not gh/curl" sentence to every description. */
   softRule: boolean;

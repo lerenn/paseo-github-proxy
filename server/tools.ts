@@ -1,3 +1,4 @@
+import { publicationTool } from "./publication";
 import { PR_STATE_QUERY, mergeStatus } from "./mergequeue";
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
@@ -254,6 +255,7 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
         return clip(r.data) + pagination(r) + served(r);
       },
     ),
+    ...(deps.publisher ? [publicationTool(kit, deps.publisher)] : []),
     ...prTools(kit),
     ...repoTools(kit),
     ...accountTools(kit),

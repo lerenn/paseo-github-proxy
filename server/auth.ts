@@ -4,7 +4,7 @@ import type { SourceId } from "../shared/config";
 import type { RateLimitTracker } from "./ratelimit";
 
 export type ExecFn = (file: string, args: string[]) => Promise<{ stdout: string; stderr: string }>;
-export type FetchFn = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => Promise<{
+export type FetchFn = (url: string, init: { method: string; headers: Record<string, string>; body?: string; redirect?: "error" }) => Promise<{
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
@@ -25,6 +25,13 @@ export interface AppCredentials {
 }
 
 export class AuthError extends Error {}
+
+/** Sanitized phase only. Never retain the underlying transport error. */
+export class AppExchangeError extends Error {
+  constructor(readonly phase: "app-exchange" | "app-response", readonly timeout: boolean) {
+    super(timeout ? "Timeout" : "Transport unavailable");
+  }
+}
 
 export type CallStage = "app" | "installation" | "token";
 
@@ -50,7 +57,7 @@ export function diagnose(status: number, stage: CallStage): string {
 export interface TokenSource {
   readonly id: SourceId;
   configured(): boolean | Promise<boolean>;
-  token(): Promise<string>;
+  token(strict?: boolean): Promise<string>;
   /** Drop any cached token (after a 401). */
   invalidate(): void;
 }
@@ -135,8 +142,9 @@ export class AppSource implements TokenSource {
     return !!c && !!c.appId && !!c.installationId && !!c.privateKey;
   }
 
-  async token(): Promise<string> {
+  async token(strict = false): Promise<string> {
     if (this.cached && this.cached.expiresAt - this.clock() > 300_000) return this.cached.token;
+    if (strict) return this.refresh(true);
     this.inflight ??= this.refresh().finally(() => {
       this.inflight = null;
     });
@@ -147,7 +155,7 @@ export class AppSource implements TokenSource {
     this.cached = null;
   }
 
-  private async refresh(): Promise<string> {
+  private async refresh(strict = false): Promise<string> {
     const c = this.credentials();
     if (!c || !this.configured()) throw new AuthError(`${this.label()}: the credentials are not configured.`);
     let jwt: string;
@@ -156,13 +164,28 @@ export class AppSource implements TokenSource {
     } catch {
       throw new AuthError(`${this.label()}: the private key is not a valid PEM key.`);
     }
-    const response = await this.fetchFn(`${this.apiBase}/app/installations/${encodeURIComponent(c.installationId)}/access_tokens`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "paseo-github-proxy" },
-    });
-    const text = await response.text();
+    let phase: "app-exchange" | "app-response" = "app-exchange";
+    let response: Awaited<ReturnType<FetchFn>>;
+    let text: string;
+    try {
+      response = await this.fetchFn(`${this.apiBase}/app/installations/${encodeURIComponent(c.installationId)}/access_tokens`, {
+        method: "POST", ...(strict ? { redirect: "error" as const } : {}),
+        headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "paseo-github-proxy" },
+      });
+      phase = "app-response";
+      text = await response.text();
+    } catch (error) {
+      if (!strict) throw error;
+      throw new AppExchangeError(phase, error instanceof Error && error.name === "TimeoutError");
+    }
     if (response.status !== 201) throw new AuthError(`${this.label()}: GitHub refused the App credentials (HTTP ${response.status}). ${diagnose(response.status, "token")} Do not retry until the credentials are fixed (Auth tab, Test connection).`);
-    const parsed = JSON.parse(text) as { token?: string; expires_at?: string };
+    let parsed: { token?: string; expires_at?: string };
+    try { parsed = JSON.parse(text); }
+    catch (error) {
+      if (!strict) throw error;
+      throw new AuthError("Malformed App response");
+    }
+    if (strict && (typeof parsed?.token !== "string" || !parsed.token)) throw new AuthError("Invalid App token response");
     if (!parsed.token) throw new AuthError(`${this.label()}: GitHub returned no installation token.`);
     this.cached = { token: parsed.token, expiresAt: parsed.expires_at ? Date.parse(parsed.expires_at) : this.clock() + 3_600_000 };
     return parsed.token;

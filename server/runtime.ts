@@ -1,3 +1,4 @@
+import { publicationStore } from "./publication-store";
 import { ScriptWatches } from "./watch";
 import path from "node:path";
 import { ActivityLog } from "./activity";
@@ -18,7 +19,7 @@ import { WakeService, type AgentSender } from "./wakeups";
 import { WebhookReceiver, WebhookServer } from "./webhook";
 
 export const nodeFetch: FetchFn = async (url, init) => {
-  const res = await fetch(url, { method: init.method, headers: init.headers, ...(init.body !== undefined ? { body: init.body } : {}), signal: AbortSignal.timeout(30_000) as never });
+  const res = await fetch(url, { method: init.method, headers: init.headers, ...(init.redirect ? { redirect: init.redirect } : {}), ...(init.body !== undefined ? { body: init.body } : {}), signal: AbortSignal.timeout(30_000) as never });
   return { status: res.status, headers: res.headers, text: () => res.text() };
 };
 
@@ -31,6 +32,10 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
   const gh = new GhCliSource();
   const apps = new AppPool(store, fetchFn);
   const proxy = new GithubProxy({ config: () => store.get(), gh, apps, fetch: fetchFn, cache, tracker, activity });
+  const publisher = publicationStore({
+    approvals: "/run/proxy-approvals", journal: "/var/lib/proxy-publish", ledger: "/var/lib/proxy-publish-generations",
+  }, Date.now);
+  const lifetime = new AbortController();
   const subscriptions = new SubscriptionStore(path.join(dir, "subscriptions.json"));
 
   // The Paseo SDK handle comes with every hook, tool and RPC context; keep the latest one for the webhook listener.
@@ -74,12 +79,13 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
   );
 
   return {
-    git, gitFallbacks: new GitHelperFallbacks(), clientApi, ensureHelper, store, cache, tracker, activity, gh, apps, proxy, subscriptions, wake, webhooks,
+    publisher, lifetime, git, gitFallbacks: new GitHelperFallbacks(), clientApi, ensureHelper, store, cache, tracker, activity, gh, apps, proxy, subscriptions, wake, webhooks,
     /** Remembers the SDK handle of the context a hook, tool or RPC runs in. */
     capturePaseo(handle: AgentSender | undefined): void {
       if (handle) paseo = handle;
     },
     dispose: () => {
+      lifetime.abort();
       cache.flush();
       void webhooks.stop();
       void clientApi.stop();
