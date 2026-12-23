@@ -52,6 +52,7 @@ describe("server entry", () => {
     const hook = hooks.get("agent.open.before")!;
     const out = await hook({ request: request() }, {});
     expect(out.tools.map((t: { name: string }) => t.name)).toContain("github_api");
+    expect(out.tools.map((t: { name: string }) => t.name)).toContain("github_publish_commit");
     expect(out.appendSystemPrompt).toBeUndefined();
     expect(await hook({ request: request({ purpose: "history" }) }, {})).toBeUndefined();
   });

@@ -146,6 +146,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_update_issue` | Edit, close or reopen an issue or PR; set, add or remove labels and assignees; lock or unlock. | `update_pr` |
 | `github_checks` | Check runs and commit status of a ref or pull request. | `read` |
 | `github_commits` | List commits, get one (files or raw diff), compare two refs. | `read` |
+| `github_publish_commit` | [Operator-approved local commit](docs/reviewed-publication.md) to one absent topic. Disabled without isolated custody. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication |
 | `github_contents` | Read a file or directory, list the tree; write or delete a file (a commit); create a branch. | read, write_file or create_branch, by operation |
 | `github_search` | Search issues, PRs, code, repos or commits. Needs a repo, org or user scope. | `read` |
 | `github_releases` | List, get, create, edit, delete releases; delete an asset. | read or manage_release, by operation |

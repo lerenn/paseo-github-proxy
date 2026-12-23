@@ -105,3 +105,25 @@ describe("chooseSources", () => {
     expect(none.blocked?.reason).toBe("unconfigured");
   });
 });
+
+it("disables redirects during strict App token acquisition", async () => {
+  const calls: string[] = [];
+  const source = new AppSource(() => ({appId:"1", installationId:"2", privateKey}), async (_url, init) => {
+    calls.push(init.redirect ?? "default");
+    return {status:307,headers:{get:()=>null},text:async()=>""};
+  });
+  await expect(source.token(true)).rejects.toThrow();
+  expect(calls).toEqual(["error"]);
+});
+
+it.each(["app-exchange","app-response"])("redacts a strict timeout at %s", async phase=>{
+  let calls=0;
+  const fail=()=>{throw Object.assign(Error("sensitive exception"),{name:"TimeoutError"})};
+  const source=new AppSource(()=>({appId:"1",installationId:"2",privateKey}),async()=>{
+    calls++;
+    if(phase==="app-exchange")fail();
+    return {status:201,headers:{get:()=>null},text:async()=>fail()};
+  });
+  await expect(source.token(true)).rejects.toMatchObject({phase,message:"Timeout",timeout:true});
+  expect(calls).toBe(1);
+});
