@@ -225,7 +225,7 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
       z.object({
         kind: z.enum(["rest", "graphql"]),
         method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional().describe("REST only. Default GET."),
-        path: z.string().optional().describe("REST only, e.g. /repos/owner/name/releases."),
+        path: z.string().optional().describe("REST only. GET accepts URL-encoded key=value pairs, e.g. /repos/owner/name/pulls?state=open. Nonempty params override inline values."),
         params: z.record(z.string(), z.union([z.string(), z.number()])).optional().describe("REST only: query string parameters."),
         body: z.unknown().optional().describe("REST only: JSON body."),
         query: z.string().optional().describe("GraphQL only: the document."),
@@ -239,7 +239,18 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
           return clip(r.data) + served(r);
         }
         if (!input.path) throw new ProxyError("invalid", "REST needs path.");
-        const r = await proxy.rest(c.ctx, { method: input.method ?? "GET", path: input.path, ...(input.params ? { query: input.params } : {}), ...(input.body !== undefined ? { body: input.body } : {}) });
+        // Split before canonicalization, without normalizing the path as a URL.
+        // Leave forbidden delimiters for the existing path validator to reject.
+        const separator = input.path.indexOf("?");
+        const inline = input.path.slice(separator + 1);
+        const split = (input.method ?? "GET") === "GET" && separator > 0 &&
+          inline.split("&").every(pair => /^[A-Za-z0-9_.-]+=(?:[A-Za-z0-9_.~+-]|%[0-9a-fA-F]{2})*$/.test(pair))
+          ? separator : -1;
+        const target = split < 0 ? { path: input.path } : {
+          path: input.path.slice(0, split),
+          rawQuery: input.path.slice(split + 1),
+        };
+        const r = await proxy.rest(c.ctx, { method: input.method ?? "GET", ...target, ...(input.params ? { query: input.params } : {}), ...(input.body !== undefined ? { body: input.body } : {}) });
         return clip(r.data) + pagination(r) + served(r);
       },
     ),

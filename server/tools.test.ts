@@ -73,6 +73,25 @@ describe("tools", () => {
     expect(generic.text).toMatch(/Generic API \(write\)/);
   });
 
+  it("github_api accepts inline queries and shares the params cache key", async () => {
+    const t = make({}, []);
+    const path = "/repos/acme/web/pulls";
+    await t.run("github_api", { kind: "rest", path: path + "?state=open" });
+    await t.run("github_api", { kind: "rest", path, params: { state: "open" } });
+    expect(t.calls.map(c => c.url)).toEqual(["https://api.github.com" + path + "?state=open"]);
+    await t.run("github_api", { kind: "rest", path: path + "?state=open&label=a%26b&label=c", params: { state: "closed" } });
+    expect(t.calls[1]!.url).toBe("https://api.github.com" + path + "?state=closed&label=a%26b&label=c");
+  });
+
+  it("keeps invalid REST paths and fragments out of the transport", async () => {
+    const t = make({}, []);
+    for (const path of ["/repos/acme/web/../pulls?state=open", "/repos/acme/web/pulls?q=x#frag", "/repos/acme/web/pulls?q=x\\y"]) {
+      expect((await t.run("github_api", { kind: "rest", path })).isError).toBe(true);
+    }
+    expect((await t.run("github_api", { kind: "rest", method: "POST", path: "/repos/acme/web/pulls?state=open" })).isError).toBe(true);
+    expect(t.calls).toHaveLength(0);
+  });
+
   it("github_api reads and graphql go through the proxy", async () => {
     const t = make({}, [{ status: 200, body: { tag: "v1" } }, { status: 200, body: { data: { ok: 1 } } }]);
     expect((await t.run("github_api", { kind: "rest", path: "/repos/acme/web/releases/latest" })).text).toContain("v1");

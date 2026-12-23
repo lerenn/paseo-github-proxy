@@ -157,7 +157,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_gists` | List, get, create, edit, delete gists. | read or manage_gists, by operation |
 | `github_project` | List and view GitHub Projects (v2), list items; add an item, set a field. | read or manage_project, by operation |
 | `github_subscribe` | Ask to be woken by a GitHub event instead of polling: subscribe, list, unsubscribe. Needs the webhook listener. | subscribe_events (subscribe only) |
-| `github_api` | REST or GraphQL for what the others do not cover. | generic_api_read / generic_api_write + the specific action |
+| `github_api` | REST or GraphQL for what the others do not cover. REST GET accepts URL-encoded inline key=value pairs such as `/repos/owner/name/pulls?state=open`. Nonempty `params` override matching keys. | generic_api_read / generic_api_write + the specific action |
 
 `repo` can be omitted: it is inferred from the agent's working directory (`origin` remote).
 
