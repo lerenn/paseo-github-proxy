@@ -1,3 +1,4 @@
+import { evidenceSessionTool, type EvidenceController } from "./server/evidence-session";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   activityRpc,
@@ -34,12 +35,39 @@ const hostAppend = (request: object): string[] => {
 };
 
 export default function contribute(server: PluginServerContext) {
+  return contributeWithEvidence(server);
+}
+
+// Only a trusted embedding host may supply a controller. The standalone loader never does.
+export function contributeWithEvidence(server: PluginServerContext, controller?: EvidenceController) {
   const rt = createRuntime();
+  let active = true;
+  const removers: (() => void)[] = [];
+  function dispose() {
+    if (!active) return;
+    active = false;
+    try {
+      for (const remove of removers.reverse()) {
+        try { remove(); } catch { console.error("[github-proxy] hook cleanup failed"); }
+      }
+    } finally { rt.dispose(); }
+  }
+  try {
+    configure(server, rt, removers, () => active, controller);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return dispose;
+}
+
+function configure(server: PluginServerContext, rt: ReturnType<typeof createRuntime>,
+  removers: (() => void)[], active: () => boolean, controller?: EvidenceController) {
 
   // Paseo before 0.17 has no `appendSystemPrompt` on session open, so with the soft rule on, a new agent also gets the
   // instruction in its saved system prompt (the way paseo-mail does) and a metadata mark. Every host: the mark keeps
   // a host that does support `appendSystemPrompt` from adding it a second time.
-  server.addHook("agent.create.before", async ({ request }) => {
+  removers.push(server.addHook("agent.create.before", async ({ request }) => {
     try {
       if (!rt.store.get().forbidRawGithub || request.config.internal) return;
       return {
@@ -51,11 +79,11 @@ export default function contribute(server: PluginServerContext) {
       console.error("[github-proxy] could not add the soft rule to the system prompt:", error);
       return;
     }
-  });
+  }));
 
   // Every agent gets the github_* tools; with the soft rule on, also an instruction to use them instead of gh/curl.
   // Paseo marks open sessions stale when the plugin reloads, and a changed setting applies to sessions opened afterwards.
-  server.addHook("agent.open.before", async ({ request }, context) => {
+  removers.push(server.addHook("agent.open.before", async ({ request }, context) => {
     rt.capturePaseo(context?.paseo);
     if (request.purpose === "history") return;
     const { forbidRawGithub, clientApi } = rt.store.get();
@@ -65,18 +93,22 @@ export default function contribute(server: PluginServerContext) {
     const env = clientApi.enabled && clientApi.injectEnv ? clientEnv({ config: clientApi, token: rt.store.clientToken(), helperPath, nodePath: process.execPath, existing: request.env, fallbacks: helperPath ? await rt.gitFallbacks.list() : [] }) : null;
     // Hosts from 0.17 take per-open instructions; older ones ignore the field and rely on the saved prompt above.
     const saved = request.metadata?.[SOFT_RULE_METADATA_KEY] === true;
+    const evidence = controller && request.workspaceId && request.purpose === "interactive" &&
+      !request.tools.some(t => t.name === "github_pr_evidence")
+      ? evidenceSessionTool(rt.proxy, controller, { owner: request.agentId, workspace: request.workspaceId }, active)
+      : undefined;
     return {
       ...request,
       ...(env ? { env: { ...request.env, ...env } } : {}),
-      tools: [...request.tools, ...buildTools({ proxy: rt.proxy, publisher: { store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now }, softRule: forbidRawGithub, subscriptions: rt.subscriptions, onContext: (p) => rt.capturePaseo(p) })],
+      tools: [...request.tools, ...buildTools({ proxy: rt.proxy, publisher: { store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now }, softRule: forbidRawGithub, subscriptions: rt.subscriptions, onContext: (p) => rt.capturePaseo(p) }), ...(evidence ? [evidence] : [])],
       ...(forbidRawGithub && !saved ? { appendSystemPrompt: [...hostAppend(request), SOFT_RULE_PROMPT] } : {}),
     };
-  });
+  }));
 
   // The hard rule: a Bash permission request that runs gh, or curl/wget at GitHub, is denied. Only requests the agent
   // raises reach this hook (an agent in bypass mode raises none), and it matches command words; it is not a sandbox.
   const hardRule = createHardRuleHandler({ enabled: () => rt.store.get().blockRawGithub, log: (entry) => rt.activity.add(entry) });
-  server.addHook("agent.permission.before", async (event, context) => {
+  removers.push(server.addHook("agent.permission.before", async (event, context) => {
     try {
       await hardRule(event, (message) =>
         context.paseo.agents.ref(event.agent.id).respondToPermission({ requestId: event.request.id, response: { behavior: "deny", message } }),
@@ -84,7 +116,7 @@ export default function contribute(server: PluginServerContext) {
     } catch (error) {
       console.error("[github-proxy] hard rule failed:", error);
     }
-  });
+  }));
 
   server.handle(overviewRpc, (_input, context) => {
     rt.capturePaseo(context?.paseo);
@@ -186,6 +218,4 @@ export default function contribute(server: PluginServerContext) {
   void rt.webhooks.apply(rt.store.get().webhooks);
   void rt.clientApi.apply(rt.store.get().clientApi);
   rt.ensureHelper();
-
-  return () => rt.dispose();
 }
