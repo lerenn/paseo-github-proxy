@@ -17,10 +17,14 @@ function make(config: Partial<Config>, replies: { status: number; body?: unknown
     const h = { "content-type": "application/json", ...(r.headers ?? {}) } as Record<string, string>;
     return { status: r.status, headers: { get: (n: string) => h[n.toLowerCase()] ?? null }, text: async () => JSON.stringify(r.body ?? {}) };
   });
+  const token = vi.fn(async () => "t");
+  const apps = config.activeSource === "app" ? [{
+    id:"example", label:"example", organization:"acme", owners:[], appId:"11", installationId:"12", default:true,
+  }] : [];
   const proxy = new GithubProxy({
     config: () => cfg,
-    gh: { id: "gh", configured: () => true, token: async () => "t", invalidate() {} },
-    apps: { list: () => [], source: () => ({ id: "app", configured: () => false, token: async () => "", invalidate() {} }) },
+    gh: { id: "gh", configured: () => true, token, invalidate() {} },
+    apps: { list: () => apps, source: () => ({ id: "app", configured: () => !!apps.length, token, invalidate() {} }) },
     fetch: fetchFn, cache: new ResponseCache(null), tracker: new RateLimitTracker(), activity: new ActivityLog(),
   });
   const tools = buildTools({ proxy, softRule, remoteOf: async () => "git@github.com:acme/web.git" });
@@ -29,7 +33,7 @@ function make(config: Partial<Config>, replies: { status: number; body?: unknown
     const parsed = tool.input.parse(input);
     return tool.execute(parsed, { agent: { id: "a1", title: "Agent one", cwd: "/work", workspaceId: null, parentAgentId: null, provider: "x", background: false, metadata: {} }, paseo: {} as never, signal: new AbortController().signal });
   };
-  return { tools, run, calls, proxy };
+  return { tools, run, calls, proxy, token };
 }
 
 describe("repoFromRemote", () => {
@@ -135,5 +139,81 @@ describe("tool registration", () => {
     expect(names(false)).toEqual(make({}, []).tools.map((t) => t.name));
     expect(new Set(names(false)).size).toBe(names(false).length);
     expect(names(false)).toEqual(expect.arrayContaining(["github_create_pr", "github_get_pr", "github_actions", "github_pr_manage", "github_merge_pr"]));
+  });
+});
+
+describe("generic App routes and repository permission provenance", () => {
+  it.each([
+    "/app", "/app/installation-requests", "/APP/INSTALLATIONS/3", "/app/installations", "/app/installations/1", "/app/installations/1/access_tokens",
+    "/repos/acme/web/installation", "/repos/acme/web/installa%74ion?x=y", "/orgs/acme/installation",
+    "/users/acme/installation", "/repositories/10/installation", "/enterprises/acme/installation",
+  ])("rejects %s without using an installation or fallback credential", async path => {
+    const t = make({ activeSource: "app", fallbackOnRateLimit: true }, []);
+    const reply = await t.run("github_api", { kind: "rest", method: "GET", path });
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toMatch(/App JWT.*Do not retry.*Test connection/);
+    expect(t.calls).toEqual([]);
+    expect(t.token).not.toHaveBeenCalled();
+  });
+
+  it("refuses App management in the settings picker and generic writes before token selection", async () => {
+    const t = make({activeSource:"gh", allowedOwners:["*"], policy:presetPolicy("full")}, []);
+    await expect(t.proxy.lookup("/app/installations/1", {}, {app:"example"})).rejects.toThrow(/App JWT/);
+    const reply = await t.run("github_api", {kind:"rest", method:"POST", path:"/app/installations/1/access_tokens"});
+    expect(reply.isError).toBe(true);
+    expect(reply.text).toMatch(/App JWT/);
+    expect(t.calls).toEqual([]);
+    expect(t.token).not.toHaveBeenCalled();
+  });
+
+  it("keeps repository content named installation readable", async () => {
+    const t = make({ activeSource: "gh" }, [{ status: 200, body: { name: "installation" } }]);
+    const reply = await t.run("github_api", { kind: "rest", path: "/repos/acme/web/contents/installation" });
+    expect(reply.isError).toBeFalsy();
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it.each([
+    [false, "denied"], [true, "reported_true"], [null, "unknown"], ["true", "unknown"], [undefined, "unknown"],
+  ] as const)("preserves push=%s without inferring installation or publisher authority", async (push, expected) => {
+    const permissions = { push, pull: true, maintain: false, extra: "untouched" };
+    const t = make({ activeSource: "gh", cacheTtlSeconds: 30 }, [{ status: 200, body: { permissions } }]);
+    for (const served of ["upstream", "cache"]) {
+      const out = JSON.parse((await t.run("github_repo_info", {repo: "acme/web"})).text!);
+      expect(out.permissions).toEqual(permissions);
+      expect(out.permission_evidence).toEqual({
+        repository_push: expected, served, request_source: served === "cache" ? null : "gh",
+        identity_verified: false, installation_grants: "unknown", publisher_write: "unknown",
+      });
+    }
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("keeps an App response separate from installation grants and publication authority", async () => {
+    const t = make({activeSource:"app", fallbackOnRateLimit:false}, [
+      {status:200, body:{permissions:{push:false, pull:true}, viewerPermission:null}},
+    ]);
+    const result = JSON.parse((await t.run("github_repo_info",{repo:"acme/web"})).text!);
+    expect(result.permissions).toEqual({push:false,pull:true});
+    expect(result.permission_evidence).toMatchObject({
+      repository_push:"denied", served:"upstream", request_source:"app",
+      identity_verified:false, installation_grants:"unknown", publisher_write:"unknown",
+    });
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("distinguishes missing permissions, conditional validation and stale data", async () => {
+    const t = make({activeSource: "gh", fallbackOnRateLimit: false, cacheTtlSeconds: 0}, [
+      {status: 200, body: {full_name: "acme/web"}, headers: {etag: '"a"'}}, {status: 304},
+      {status: 429, headers: {"retry-after":"60"}},
+    ]);
+    for (const served of ["upstream", "revalidated", "stale"]) {
+      const text = (await t.run("github_repo_info", {repo: "acme/web"})).text!;
+      const out = JSON.parse(text.split("\n(note:")[0]);
+      expect(out).not.toHaveProperty("permissions");
+      expect(out.permission_evidence).toMatchObject({
+        served, repository_push: "unknown", request_source: served === "stale" ? null : "gh", publisher_write: "unknown",
+      });
+    }
   });
 });

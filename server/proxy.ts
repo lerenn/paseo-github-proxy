@@ -11,7 +11,21 @@ import { canonicalRestPath, parseOwner, parseRepo, PathError } from "./path";
 import { evaluate, ownerAllowed, ownerDenial, type Decision } from "./policy";
 import { detectLimit, limitMessage, parseRateLimit, resourceOf, SearchQueue, type RateLimitTracker } from "./ratelimit";
 
+interface OwnerRead {
+  readonly url: string;
+  check(key: string): void;
+  consume(response: Awaited<ReturnType<FetchFn>>): Promise<string>;
+}
+export type ClientContext = Readonly<{
+  kind: "client";
+  caller: string;
+  tool: string;
+  ownerRead: OwnerRead;
+}>;
+export type ProxyContext = CallContext | ClientContext;
 export interface CallContext {
+  kind?: "agent";
+  ownerRead?: never;
   /** Internal, per-invocation permission checks for a trusted evidence transaction. */
   retainEvidenceCheck?: (scope: string, check: () => void) => void;
   beforeEvidenceRead?: (identity?: string) => void;
@@ -67,11 +81,13 @@ export interface ProxyDeps {
 }
 
 export interface PublicationFence {
+  send: (fetch: FetchFn) => FetchFn;
   token(stage: "app-token" | "app-exchange" | "app-response" | null): void;
   check(): void;
   dispatch(): void;
 }
 interface Prepared {
+  ownerRead?: OwnerRead;
   publication?: PublicationFence;
   method: string;
   url: string;
@@ -127,7 +143,7 @@ export class GithubProxy {
 
   // ---- public entry points -------------------------------------------------------------------
 
-  async rest(ctx: CallContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string; publication?: PublicationFence }): Promise<ProxyResponse> {
+  async rest(ctx: ProxyContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string; publication?: PublicationFence }): Promise<ProxyResponse> {
     input.publication?.check();
     const method = input.method.toUpperCase();
     let path: string;
@@ -149,17 +165,28 @@ export class GithubProxy {
     // A curated tool states what it does; only github_api is classified from the path.
     if (input.actions) classified.actions = input.actions;
     const body = input.body === undefined ? undefined : JSON.stringify(input.body);
-    const evidence = ctx.tool === "github_pr_evidence";
-    return this.run(ctx, { method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path), cacheable: method === "GET" && !input.publication && !evidence, publication: input.publication,
-      evidence, beforeEvidenceRead: ctx.beforeEvidenceRead,
-      retainEvidenceCheck: ctx.retainEvidenceCheck, owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}), invalidates: invalidationOf(classified.repo, path) });
+    if (ctx.kind === "client" && (!ctx.ownerRead || input.publication || input.actions || input.accept || input.rawQuery ||
+        ctx.tool !== "github_api" || method !== "GET" || body !== undefined || url !== ctx.ownerRead.url ||
+        !classified.repo || classified.actions.length !== 1 || classified.actions[0] !== "generic_api_read"))
+      throw new ProxyError("denied", "Authenticated read mismatch");
+    const evidence = ctx.kind !== "client" && ctx.tool === "github_pr_evidence";
+    return this.run(ctx, {
+      method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path),
+      cacheable: method === "GET" && !input.publication && !evidence && !ctx.ownerRead,
+      publication: input.publication, ownerRead: ctx.ownerRead, evidence,
+      beforeEvidenceRead: evidence ? ctx.beforeEvidenceRead : undefined,
+      retainEvidenceCheck: evidence ? ctx.retainEvidenceCheck : undefined,
+      owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}),
+      invalidates: invalidationOf(classified.repo, path),
+    });
   }
 
   /**
    * `actions` (and `owner` when there is no repo) are for curated tools, whose document is fixed in code: they state what
    * the call does, and the document is not parsed for scoping. Only `github_api` is classified from the document.
    */
-  async graphql(ctx: CallContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string }): Promise<ProxyResponse> {
+  async graphql(ctx: ProxyContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string }): Promise<ProxyResponse> {
+    if (ctx.kind === "client") throw new ProxyError("denied", "GraphQL unavailable to this client");
     let classified: ReturnType<typeof classifyGraphql>;
     try {
       if (input.repo) parseRepo(input.repo);
@@ -271,10 +298,11 @@ export class GithubProxy {
     return evaluate(config.policy, target, actions);
   }
 
-  private record(ctx: CallContext, c: Classified, status: ActivityStatus, extra: { httpStatus?: number | null; source?: SourceId | null; app?: string | null; detail?: string; started: number }): void {
+  private record(ctx: ProxyContext, c: Classified, status: ActivityStatus, extra: { httpStatus?: number | null; source?: SourceId | null; app?: string | null; detail?: string; started: number }): void {
     this.deps.activity.add({
-      agentId: ctx.agentId,
-      agentTitle: ctx.agentTitle,
+      // Existing activity schema uses these columns for all callers.
+      agentId: ctx.kind === "client" ? "client:" + ctx.caller : ctx.agentId,
+      agentTitle: ctx.kind === "client" ? "Client " + ctx.caller : ctx.agentTitle,
       tool: ctx.tool,
       repo: c.repo || c.owners.join(", "),
       action: c.actions.join("+"),
@@ -306,12 +334,12 @@ export class GithubProxy {
     this.record(ctx, classified, "allowed", { detail, started: this.clock() });
   }
 
-  private refuse(ctx: CallContext, c: Classified, message: string, by?: { rule: string | null; action: Action | null }): never {
+  private refuse(ctx: ProxyContext, c: Classified, message: string, by?: { rule: string | null; action: Action | null }): never {
     this.record(ctx, c, "denied", { detail: message, started: this.clock() });
     throw new ProxyError("denied", message, null, null, by ? { rule: by.rule, action: by.action } : null);
   }
 
-  private async run(ctx: CallContext, p: Prepared): Promise<ProxyResponse> {
+  private async run(ctx: ProxyContext, p: Prepared): Promise<ProxyResponse> {
     const started = this.clock();
     const verdict = this.judge(p.classified);
     if (!verdict.allowed) {
@@ -334,7 +362,7 @@ export class GithubProxy {
       const e = error instanceof ProxyError ? error : p.publication
         ? new ProxyError("invalid", "Local publication check failed")
         : new ProxyError("http", (error as Error).message);
-      this.record(ctx, p.classified, e.kind === "denied" ? "denied" : e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
+      this.record(ctx, p.classified, e.kind === "denied" ? "denied" : e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.ownerRead ? "owner read " + e.kind : p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
       throw e;
     }
   }
@@ -371,6 +399,12 @@ export class GithubProxy {
         throw new ProxyError("denied", "Evidence requires a read through the selected GitHub App. Stop and report. Do not retry.");
       }
       return [this.appCredential(p)];
+    }
+    if (p.ownerRead) {
+      if (config.activeSource !== "app") throw new ProxyError("denied", "App source required");
+      const app = this.appCredential(p);
+      p.ownerRead.check(app.key);
+      return [app];
     }
     if (p.via) return [this.appCredential(p)];
     const gh = this.ghCredential();
@@ -494,6 +528,9 @@ export class GithubProxy {
           throw new ProxyError("auth", "App token unavailable");
         }
         p.publication.token(null);
+      } else if (p.ownerRead) {
+        p.ownerRead.check(cred.key);
+        token = await tokenSource.token(true);
       } else {
         this.confirmEvidence(p, cred);
         token = await tokenSource.token();
@@ -508,6 +545,12 @@ export class GithubProxy {
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "paseo-github-proxy",
       };
+      if (p.ownerRead) {
+        p.ownerRead.check(cred.key);
+        if (!this.judge(p.classified).allowed) throw new ProxyError("denied", "Policy changed");
+        headers["Accept-Encoding"] = "identity";
+        headers["Cache-Control"] = "no-store, no-cache";
+      }
       if (p.body !== undefined) headers["Content-Type"] = "application/json";
       if (entry?.etag) headers["If-None-Match"] = entry.etag;
       this.searches.markStart(cred.key, p.resource);
@@ -523,18 +566,30 @@ export class GithubProxy {
       }
       this.confirmEvidence(p, cred);
       try {
-        res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.publication || p.evidence ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
+        const send = p.publication ? p.publication.send(this.deps.fetch) : this.deps.fetch;
+        res = await send(p.url, { method: p.method, headers, ...(p.publication || p.evidence || p.ownerRead ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
       } catch (error) { throw transport(error); }
       this.confirmEvidence(p, cred);
       const now = this.clock();
-      try { text = res.status === 304 ? "" : await res.text(); }
+      try {
+        if (p.ownerRead) {
+          if (res.status === 200) text = await p.ownerRead.consume(res);
+          else {
+            const stream = res.originalBytes?.();
+            if (stream && "cancel" in stream && typeof stream.cancel === "function") {
+              try { await stream.cancel(); } catch { /* leave denied */ }
+            }
+            text = "";
+          }
+        } else text = res.status === 304 ? "" : await res.text();
+      }
       catch (error) { throw transport(error); }
       p.publication?.check();
       this.confirmEvidence(p, cred);
       const reading = parseRateLimit(res.headers, now);
       this.deps.tracker.record(cred.key, reading && { ...reading, resource: res.headers.get("x-ratelimit-resource") ?? p.resource });
 
-      if (!p.publication && !p.evidence && res.status === 401 && attempt === 0) {
+      if (!p.publication && !p.evidence && !p.ownerRead && res.status === 401 && attempt === 0) {
         tokenSource.invalidate();
         continue;
       }
@@ -550,6 +605,11 @@ export class GithubProxy {
           });
         reportLimit?.([`${cred.label} upstream HTTP ${res.status} (${reason}, ${p.resource})`, ...fields].join(" · "));
         return { kind: "limited", until: verdict.until };
+      }
+      if (p.ownerRead) {
+        if (res.status !== 200) throw new ProxyError("http", "Read refused", res.status);
+        p.ownerRead.check(cred.key);
+        if (!this.judge(p.classified).allowed) throw new ProxyError("denied", "Policy changed");
       }
       if (res.status === 304 && entry) {
         this.deps.cache.touch(key, now);

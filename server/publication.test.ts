@@ -9,7 +9,8 @@ import { ActivityLog } from "./activity";
 import { AppExchangeError, AuthError, type FetchFn, type TokenSource } from "./auth";
 import { ResponseCache } from "./cache";
 import { GithubProxy } from "./proxy";
-import { digest, operationId, verifySource, type Approval } from "./publication-source";
+import { approvalSchema, digest, operationId, verifySource, type Approval } from "./publication-source";
+import type { PublicationHost, PublicationIssuer, PublicationLease } from "./publication-host";
 import { publicationStore, stages } from "./publication-store";
 import { RateLimitTracker } from "./ratelimit";
 import { buildTools } from "./tools";
@@ -60,7 +61,7 @@ function setup(length = 0, file = "note.txt") {
     chmodSync(join(root,id), 0o700);
   }
   function issue() {
-    const raw = JSON.stringify(approval);
+    const raw = JSON.stringify(approvalSchema.parse(approval));
     writeFileSync(paths.desc, raw, {mode:0o600});
     writeFileSync(join(roots.approvals,id,"archive.json"),raw,{mode:0o600});
     for (const p of [paths.ledger,paths.journal]) writeFileSync(join(p,"ready"),digest(raw), {mode:0o600});
@@ -116,7 +117,15 @@ function setup(length = 0, file = "note.txt") {
     }};
   };
   const signal=new AbortController(), life=new AbortController(), activity=new ActivityLog();
-  function restart() {
+  // The issuer outlives each reconstructed tool registry. Independent of the native file journals.
+  const row: ReturnType<PublicationIssuer["state"]> = {
+    operation:id, binding:digest(JSON.stringify(approvalSchema.parse(approval))), spent:0, outcome:"unused",
+  };
+  const host = {
+    begins:0, finishes:0, active:false, held:false, beforeFinish:()=>{},
+    send: ((_url, request) => request.dispatch()) as PublicationLease["send"],
+  };
+  function restart(override?: PublicationHost | null) {
     const proxy=new GithubProxy({config:()=>cfg,apps,gh,fetch,cache:new ResponseCache(null),tracker:new RateLimitTracker(),activity});
     const now=()=>state.now;
     const store=publicationStore(roots,now,process.getuid!());
@@ -131,9 +140,31 @@ function setup(length = 0, file = "note.txt") {
       };
       return record;
     };
-    const tool=buildTools({proxy,softRule:true,publisher:{store,lifetime:life.signal,now}}).find(t=>t.name==="github_publish_commit")!;
+    const issuer: PublicationIssuer = {
+      statusStore:store, state:()=>({...row}),
+      begin(key,mode) {
+        if (key!==id || host.active || host.held || (mode==="publish" && row.spent)) throw Error("held");
+        store.open(key).confirm();
+        host.begins++;
+        host.active=true;
+        if(mode==="publish") { row.spent=1; row.outcome="unknown"; }
+        return {
+          store,
+          send:host.send,
+          finish(answer) {
+            host.finishes++;
+            host.beforeFinish();
+            host.active=false;
+            if (mode==="publish" && answer?.last==="verified" && !host.held) row.outcome="verified";
+            return {outcome:row.outcome==="verified"?"verified":"unknown",observation:answer?.observation};
+          },
+        };
+      },
+    };
+    const binding = override === null ? undefined : override ?? {resolve:()=>issuer};
+    const tool=buildTools({proxy,softRule:true,publisher:{store,issuer:binding,lifetime:life.signal,now}}).find(t=>t.name==="github_publish_commit")!;
     return async (action="publish",extra={})=>{
-      const args={operation:id,action,...extra};
+      const args={...(action==="preflight"?{}:{operation:id}),action,...extra};
       const frame=JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name:tool.name,arguments:args}})+"\n";
       const pipe=new PassThrough();
       pipe.end(frame);
@@ -149,7 +180,7 @@ function setup(length = 0, file = "note.txt") {
       return {error:!!result.isError,...JSON.parse(result.text!)};
     };
   }
-  return {state, paths, approval, source, roots,id, cfg, app, issue, signal, life, auth, apps, restart, run:restart(), activity};
+  return {state, paths, approval, source, roots,id, cfg, host, row, app, issue, signal, life, auth, apps, restart, run:restart(), activity};
 }
 
 describe("reviewed topic publication",()=>{
@@ -441,5 +472,77 @@ describe("independent inspection and App failure boundaries",()=>{
     expect(await f.run()).toMatchObject({error:true,outcome:"unknown",reason:"proof-or-storage"});
     expect(s.posts).toHaveLength(0);
     expect(await f.restart()("status")).toMatchObject({last:"tree-intent"});
+  });
+});
+
+describe("protected publisher binding",()=>{
+  it("reports missing dependencies locally and never falls back to ready files",async()=>{
+    const f=setup();
+    const standalone=f.restart(null);
+    expect(await standalone("preflight")).toMatchObject({ready:false,blocker:"issuer_unbound",publisher_write:"unknown"});
+    for(const action of ["publish","status","reconcile"]) expect(await standalone(action)).toMatchObject({error:true,blocker:"issuer_unbound"});
+    for(const missing of ["decision_custody","review_archive","durable_storage","withdrawal_fence"] as const) {
+      const bound=f.restart({resolve:()=>({missing})});
+      expect(await bound("preflight")).toMatchObject({ready:false,blocker:missing});
+      expect(await bound()).toMatchObject({error:true,blocker:missing});
+    }
+    const fail=f.restart({resolve:()=>{throw Error("private diagnostic");}});
+    expect(await fail("preflight")).toMatchObject({ready:false,blocker:"issuer_unavailable"});
+    expect(f.state.out.join("")).not.toContain("private diagnostic");
+    expect(await f.run("preflight")).toMatchObject({ready:true,scope:"dependencies-only",publisher_write:"unknown"});
+    await expect(f.run("preflight",{operation:f.id})).rejects.toThrow();
+    await expect(f.run("preflight",{issuer:"other"})).rejects.toThrow();
+    expect(f.state.tokens+f.host.begins).toBe(0);
+    expect(readdirSync(f.paths.ledger)).toEqual(["ready"]);
+  });
+  it("binds the native caller and refuses substitution before begin",async()=>{
+    const f=setup();
+    let seen;
+    await f.restart({resolve(caller,op){seen={...caller,op};return {missing:"caller"};}})();
+    expect(seen).toEqual({agentId:"caller",workspaceId:"workspace",signal:f.signal.signal,op:f.id});
+    f.state.agentId="other";
+    expect((await f.run()).error).toBe(true);
+    f.state.agentId="caller";
+    f.row.binding="0".repeat(64);
+    expect((await f.run()).error).toBe(true);
+    expect(f.host.begins+f.state.tokens).toBe(0);
+  });
+  it("requires settlement and durable readback before reporting success after restart",async()=>{
+    const f=setup();
+    f.host.beforeFinish=()=>{throw Error("private failure");};
+    expect(await f.run()).toMatchObject({error:true,outcome:"unknown"});
+    expect(f.host.finishes).toBe(1);
+    expect(await f.restart()("status")).toMatchObject({last:"verified",outcome:"unknown"});
+    expect((await f.restart()()).error).toBe(true);
+    expect(f.state.posts).toHaveLength(3);
+    expect(f.state.out.join("")).not.toContain("private failure");
+  });
+  it.each(["withdraw","late","double","substitute","expire"])("holds a %s dispatch without replay",async reason=>{
+    const f=setup();
+    let exposed: string[]=[];
+    f.host.send=async (_url,request)=>{
+      exposed=Object.keys(request).sort();
+      if(reason==="withdraw")throw Error("withdrawn");
+      if(reason==="expire")f.state.now=f.approval.expiresAt;
+      if(reason==="late")await Promise.resolve();
+      const response=request.dispatch();
+      if(reason==="double")request.dispatch();
+      return reason==="substitute"?{...await response}:response;
+    };
+    expect(await f.run()).toMatchObject({error:true,outcome:"unknown"});
+    expect(exposed).toEqual(["dispatch","method","redirect"]);
+    expect(f.host.finishes).toBe(1);
+    expect(f.state.sent).toHaveLength(["double","substitute"].includes(reason)?1:0);
+    expect((await f.restart()()).error).toBe(true);
+    expect(f.host.begins).toBe(1);
+    expect(f.state.posts).toHaveLength(0);
+  });
+  it("holds the claim across a restart even if both native journals still look unused",async()=>{
+    const f=setup();
+    f.row.spent=1;
+    f.row.outcome="unknown";
+    expect(await f.restart()("status")).toMatchObject({outcome:"unknown"});
+    expect((await f.restart()()).error).toBe(true);
+    expect(f.host.begins+f.state.tokens).toBe(0);
   });
 });

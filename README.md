@@ -129,7 +129,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | --- | --- | --- |
 | `github_pr_evidence` | Optional host integration only. Verifies a host-assigned PR step with fresh GitHub App reads. The default plugin does not offer this tool. |
 | `github_policy` | What you may do on a repo (every action allowed or denied, with the reason) and the active rate-limit state. | — |
-| `github_repo_info` | Description, default branch, visibility, topics, open issue count; include readme or languages. | `read` |
+| `github_repo_info` | Repository details, raw permissions and permission evidence. Optional readme and languages. | `read` |
 | `github_list_branches` | List branches. | `read` |
 | `github_delete_branch` | Delete a branch. | `delete_branch` |
 | `github_list_prs` | List pull requests. | `read` |
@@ -147,7 +147,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_update_issue` | Edit, close or reopen an issue or PR; set, add or remove labels and assignees; lock or unlock. | `update_pr` |
 | `github_checks` | Check runs and commit status of a ref or pull request. | `read` |
 | `github_commits` | List commits, get one (files or raw diff), compare two refs. | `read` |
-| `github_publish_commit` | [Operator-approved local commit](docs/reviewed-publication.md) to one absent topic. Disabled without isolated custody. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication |
+| `github_publish_commit` | Local dependency preflight or [reviewed publication](docs/reviewed-publication.md) to one absent topic. Requires a protected issuer. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication |
 | `github_contents` | Read a file or directory, list the tree; write or delete a file (a commit); create a branch. | read, write_file or create_branch, by operation |
 | `github_search` | Search issues, PRs, code, repos or commits. Needs a repo, org or user scope. | `read` |
 | `github_releases` | List, get, create, edit, delete releases; delete an asset. | read or manage_release, by operation |
@@ -163,6 +163,14 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 
 `repo` can be omitted: it is inferred from the agent's working directory (`origin` remote).
 
+### Installation diagnostics and repository permissions
+
+Generic REST calls cannot use App JWTs. The Proxy refuses App-only installation lookups and management requests before it checks the cache or selects a token. An authorized administrator can use **Auth → Test connection** for a configured App. This separate check covers that App and installation. It cannot certify a particular repository write. The settings picker retains its installation-token lookup at `/installation/repositories`.
+
+`github_repo_info` preserves the returned `permissions` value, including any extra fields. A missing value stays absent. The additional `permission_evidence.repository_push` is `denied` for explicit false in that response, `reported_true` for explicit true and `unknown` otherwise. It describes the repository response only.
+
+`served` distinguishes a new body (`upstream`), a reused body (`cache`), a previously stored body validated by a conditional request (`revalidated`) and an older rate-limit fallback (`stale`). `request_source` identifies the source type of an upstream or validation request and is null for cache and stale results. Neither the age of the original grant nor the identity behind the body is verified. `identity_verified` remains false. `installation_grants` and `publisher_write` remain unknown. A grant shown in App settings and an allowed local policy also leave effective publication capability unverified.
+
 ## How a call is handled
 
 1. Owner allowlist, then policy (denials name the rule and reason).
@@ -170,6 +178,10 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 3. Auth source: the active one, then the other if fallback is on. With Apps, the App is chosen by the owner of the call (the App claiming it, else the default App); a call spanning owners of two Apps is refused. A credential that is rate limited is skipped until its reset.
 4. Rate limit: upstream searches share a queue across agents per credential. The proxy spaces regular searches by at least 3 seconds and code searches by at least 7 seconds. These are local pacing intervals. GitHub's authenticated limits are 30 and 10 requests per minute, respectively. Primary exhaustion pauses its resource bucket. Secondary or unspecified throttles pause the credential. With nothing left to try, the proxy serves a stale cached answer or returns a retry time. Activity details retain the upstream status and rate-limit headers, including when fallback succeeds.
 5. Writes invalidate the cached reads of that repository, and so does a verified webhook event for it (see Webhooks). Cached answers are keyed by credential (`gh` or the App), so an answer fetched with one identity is never served to another.
+
+### Optional embedding interface
+
+A trusted host can use [the shared tool registry](docs/adrs/2026-12-24-shared-tool-registry.md) to receive complete bytes for previously authorized repository GETs through `github_api`. The host supplies authentication and durable claims. The default installation exposes no client port. Agent tools and the optional PR evidence controller keep their existing interfaces.
 
 ## Website
 

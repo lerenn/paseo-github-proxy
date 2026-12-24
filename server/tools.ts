@@ -1,9 +1,10 @@
+import { prepareRegistry, type NamedRegistry } from "./named-tools";
 import { publicationTool } from "./publication";
 import { PR_STATE_QUERY, mergeStatus } from "./mergequeue";
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ACTIONS, ACTION_INFO } from "../shared/actions";
-import { ProxyError } from "./proxy";
+import { ProxyError, type ProxyContext, type ProxyResponse } from "./proxy";
 import { accountTools } from "./tools-account";
 import { prTools } from "./tools-pr";
 import { eventTools } from "./tools-events";
@@ -26,14 +27,34 @@ export function withSoftRule(systemPrompt: unknown): string {
   if (current.includes(SOFT_RULE_PROMPT)) return current;
   return current ? `${current}\n\n${SOFT_RULE_PROMPT}` : SOFT_RULE_PROMPT;
 }
-const SOFT_RULE_DESCRIPTION = " Use this instead of the gh CLI or curl.";
 
 const THREADS_QUERY =
   "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewThreads(first: 100) { nodes { id isResolved isOutdated path line comments(first: 10) { nodes { databaseId author { login } body } } } } } } }";
 
+// Repository permissions describe this response only. A stale response may
+// carry the last throttled source, which is not the cached body's identity.
+function permissionEvidence(response: ProxyResponse, permissions: unknown) {
+  const push = permissions && typeof permissions === "object" && Object.hasOwn(permissions, "push")
+    ? (permissions as { push: unknown }).push : undefined;
+  return {
+    repository_push: push === false ? "denied" : push === true ? "reported_true" : "unknown",
+    served: response.served,
+    request_source: response.served === "upstream" || response.served === "revalidated" ? response.source : null,
+    identity_verified: false,
+    installation_grants: "unknown",
+    publisher_write: "unknown",
+  };
+}
+
 /** Builds the agent tools. Rebuilt for each session, so the description reflects the soft rule at that moment. */
 export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
-  const kit = createKit(deps);
+  return createToolRegistry(deps).agentTools(deps.softRule);
+}
+
+// One set of declarations. Only descriptions vary between agent sessions.
+export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
+  const kit = createKit({ ...deps, softRule: false });
+  const registry = prepareRegistry(kit);
   const { proxy, tool, get, write } = kit;
 
   const tools: AgentToolDefinition[] = [
@@ -48,13 +69,13 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
 
     tool(
       "github_repo_info",
-      "Get repository information: description, default branch, visibility, topics, open issue count. include: readme (decoded, first 8000 characters) and languages (bytes per language).",
+      "Get repository information: description, default branch, visibility, topics, open issue count. Raw permissions and response provenance do not verify publisher access. include: readme (decoded, first 8000 characters) and languages (bytes per language).",
       z.object({ repo: repoField, include: z.array(z.enum(["readme", "languages"])).optional() }),
       async ({ repo, include }, _ctx, c) => {
         const target = await c.repo(repo);
         const r = await get(c, `/repos/${target}`);
         const d = r.data as Record<string, any>;
-        const out: Record<string, unknown> = { full_name: d.full_name, description: d.description, default_branch: d.default_branch, private: d.private, archived: d.archived, fork: d.fork, topics: d.topics, open_issues_count: d.open_issues_count, pushed_at: d.pushed_at, url: d.html_url, permissions: d.permissions };
+        const out: Record<string, unknown> = { full_name: d.full_name, description: d.description, default_branch: d.default_branch, private: d.private, archived: d.archived, fork: d.fork, topics: d.topics, open_issues_count: d.open_issues_count, pushed_at: d.pushed_at, url: d.html_url, permissions: d.permissions, permission_evidence: permissionEvidence(r, d.permissions) };
         if (include?.includes("languages")) out.languages = (await get(c, `/repos/${target}/languages`)).data;
         if (include?.includes("readme")) {
           const readme = (await get(c, `/repos/${target}/readme`)).data as Record<string, any>;
@@ -220,7 +241,7 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
       },
     ),
 
-    tool(
+    registry.share(
       "github_api",
       "Generic GitHub access for what the other github_* tools do not cover. kind=rest: give method and path (e.g. /repos/o/r/releases). kind=graphql: give query (and repo, variables). Each call is checked against the policy as a generic API read or write and may be denied; prefer the specific tools.",
       z.object({
@@ -233,27 +254,16 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
         variables: z.record(z.string(), z.unknown()).optional().describe("GraphQL only."),
         repo: z.string().optional().describe("owner/name the call is about. Required for GraphQL."),
       }),
-      async (input, _ctx, c) => {
+      async (input, ctx) => {
         if (input.kind === "graphql") {
           if (!input.query) throw new ProxyError("invalid", "GraphQL needs query.");
-          const r = await proxy.graphql(c.ctx, { query: input.query, ...(input.variables ? { variables: input.variables } : {}), repo: input.repo ?? "" });
-          return clip(r.data) + served(r);
+          return proxy.graphql(ctx, { query: input.query, ...(input.variables ? { variables: input.variables } : {}), repo: input.repo ?? "" });
         }
-        if (!input.path) throw new ProxyError("invalid", "REST needs path.");
-        // Split before canonicalization, without normalizing the path as a URL.
-        // Leave forbidden delimiters for the existing path validator to reject.
-        const separator = input.path.indexOf("?");
-        const inline = input.path.slice(separator + 1);
-        const split = (input.method ?? "GET") === "GET" && separator > 0 &&
-          inline.split("&").every(pair => /^[A-Za-z0-9_.-]+=(?:[A-Za-z0-9_.~+-]|%[0-9a-fA-F]{2})*$/.test(pair))
-          ? separator : -1;
-        const target = split < 0 ? { path: input.path } : {
-          path: input.path.slice(0, split),
-          rawQuery: input.path.slice(split + 1),
-        };
-        const r = await proxy.rest(c.ctx, { method: input.method ?? "GET", ...target, ...(input.params ? { query: input.params } : {}), ...(input.body !== undefined ? { body: input.body } : {}) });
-        return clip(r.data) + pagination(r) + served(r);
+        return githubApiRest(proxy, ctx, input);
       },
+      (r, input) => clip(r.data) + (input.kind === "rest" ? pagination(r) : "") + served(r),
+      (input) => input.kind === "rest" && input.method === "GET" && !!input.path && !!input.params &&
+        Object.keys(input).every(k => ["kind", "method", "path", "params"].includes(k)),
     ),
     ...(deps.publisher ? [publicationTool(kit, deps.publisher)] : []),
     ...prTools(kit),
@@ -261,5 +271,23 @@ export function buildTools(deps: ToolsDeps): AgentToolDefinition[] {
     ...accountTools(kit),
     ...eventTools(kit),
   ];
-  return tools;
+  return registry.finish(tools);
+}
+
+// Shared by the registered github_api tool and the optional authenticated reader.
+function githubApiRest(proxy: ToolsDeps["proxy"], ctx: ProxyContext,
+    input: { path?: string; method?: string; params?: Record<string, string | number>; body?: unknown }) {
+  if (!input.path) throw new ProxyError("invalid", "REST needs path.");
+  // Split before canonicalization, without normalizing the path as a URL.
+  // Leave forbidden delimiters for the existing path validator to reject.
+  const separator = input.path.indexOf("?");
+  const inline = input.path.slice(separator + 1);
+  const split = (input.method ?? "GET") === "GET" && separator > 0 &&
+    inline.split("&").every(pair => /^[A-Za-z0-9_.-]+=(?:[A-Za-z0-9_.~+-]|%[0-9a-fA-F]{2})*$/.test(pair))
+    ? separator : -1;
+  const target = split < 0 ? { path: input.path } : {
+    path: input.path.slice(0, split),
+    rawQuery: input.path.slice(split + 1),
+  };
+  return proxy.rest(ctx, { method: input.method ?? "GET", ...target, ...(input.params ? { query: input.params } : {}), ...(input.body !== undefined ? { body: input.body } : {}) });
 }

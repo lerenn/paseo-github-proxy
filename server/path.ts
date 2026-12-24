@@ -82,6 +82,15 @@ export function canonicalRestPath(path: string, method?: string): string {
     }
     if (/%2f/i.test(segment)) refuse(`the path ${show(path)}`, "it has an encoded slash");
   }
+  // App management requires a different principal. Match decoded route names
+  // only for refusal. The separate administrator check owns its own App JWT.
+  // /installation/repositories remains an installation-token discovery route.
+  const route = decodeURIComponent(path);
+  if (/^\/app(?:$|\/(?:installations|installation-requests)(?:\/|$))/i.test(route) ||
+      /^\/(?:repos\/[^/]+\/[^/]+|(?:repositories|orgs|organizations|users|enterprises)\/[^/]+)\/installation(?:\/|$)/i.test(route)) {
+    throw new PathError("Unsupported GitHub App authentication. This route requires an App JWT. " +
+      "Generic Proxy calls cannot use one. Do not retry. For authorized diagnostics, use Auth → Test connection for the configured App.");
+  }
   const [first, second, third] = segments;
   const named = (segment: string | undefined, valid: (s: string) => boolean, what: string): void => {
     if (segment === undefined) return;
