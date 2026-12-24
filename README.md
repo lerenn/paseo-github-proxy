@@ -127,6 +127,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 
 | Tool | What it does | Action |
 | --- | --- | --- |
+| `github_pr_evidence` | Optional host integration only. Verifies a host-assigned PR step with fresh GitHub App reads. The default plugin does not offer this tool. |
 | `github_policy` | What you may do on a repo (every action allowed or denied, with the reason) and the active rate-limit state. | — |
 | `github_repo_info` | Description, default branch, visibility, topics, open issue count; include readme or languages. | `read` |
 | `github_list_branches` | List branches. | `read` |

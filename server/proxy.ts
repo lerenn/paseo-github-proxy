@@ -12,6 +12,9 @@ import { evaluate, ownerAllowed, ownerDenial, type Decision } from "./policy";
 import { detectLimit, limitMessage, parseRateLimit, resourceOf, SearchQueue, type RateLimitTracker } from "./ratelimit";
 
 export interface CallContext {
+  /** Internal, per-invocation permission checks for a trusted evidence transaction. */
+  retainEvidenceCheck?: (scope: string, check: () => void) => void;
+  beforeEvidenceRead?: (identity?: string) => void;
   agentId: string;
   agentTitle: string;
   tool: string;
@@ -43,6 +46,7 @@ export interface ProxyResponse {
   etag?: string | null;
   contentType?: string;
   source: SourceId | null;
+  evidenceIdentity?: string;
   /** Label of the GitHub App whose credentials served (or keyed the cached answer of) the call. */
   app: string | null;
 }
@@ -75,6 +79,9 @@ interface Prepared {
   classified: Classified;
   resource: string;
   cacheable: boolean;
+  evidence?: boolean;
+  beforeEvidenceRead?: CallContext["beforeEvidenceRead"];
+  retainEvidenceCheck?: CallContext["retainEvidenceCheck"];
   /** The owners the call touches: they decide which GitHub App serves it. */
   owners: string[];
   /** Overrides the Accept header (raw diffs, for example). Part of the cache key. */
@@ -88,6 +95,7 @@ interface Prepared {
 /** A credential a call may use: the gh CLI, or the GitHub App that serves the call's owner. */
 interface Credential {
   key: string;
+  evidenceIdentity?: string;
   source: SourceId;
   label: string;
   /** The App label, for the activity log. */
@@ -141,7 +149,10 @@ export class GithubProxy {
     // A curated tool states what it does; only github_api is classified from the path.
     if (input.actions) classified.actions = input.actions;
     const body = input.body === undefined ? undefined : JSON.stringify(input.body);
-    return this.run(ctx, { method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path), cacheable: !input.publication && method === "GET", publication: input.publication, owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}), invalidates: invalidationOf(classified.repo, path) });
+    const evidence = ctx.tool === "github_pr_evidence";
+    return this.run(ctx, { method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path), cacheable: method === "GET" && !input.publication && !evidence, publication: input.publication,
+      evidence, beforeEvidenceRead: ctx.beforeEvidenceRead,
+      retainEvidenceCheck: ctx.retainEvidenceCheck, owners: classified.owners, ...(input.accept ? { accept: input.accept } : {}), invalidates: invalidationOf(classified.repo, path) });
   }
 
   /**
@@ -323,7 +334,7 @@ export class GithubProxy {
       const e = error instanceof ProxyError ? error : p.publication
         ? new ProxyError("invalid", "Local publication check failed")
         : new ProxyError("http", (error as Error).message);
-      this.record(ctx, p.classified, e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
+      this.record(ctx, p.classified, e.kind === "denied" ? "denied" : e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
       throw e;
     }
   }
@@ -350,11 +361,17 @@ export class GithubProxy {
   private appCredential(p: Prepared): Credential {
     const { app, problem } = p.via ? { app: this.deps.apps.list().find((a) => a.id === p.via!.app) ?? null, problem: "That GitHub App no longer exists." } : this.appFor(p.owners);
     if (!app) return { key: "app:", source: "app", label: "GitHub App", app: null, token: null, problem: problem ?? "No GitHub App is configured. Ask the user to add one in GitHub Proxy → Auth." };
-    return { key: appKey(app.id), source: "app", label: `GitHub App "${appName(app)}"`, app: appName(app), token: this.deps.apps.source(app.id) };
+    return { key: appKey(app.id), evidenceIdentity: JSON.stringify([app.id, app.appId, app.installationId]), source: "app", label: `GitHub App "${appName(app)}"`, app: appName(app), token: this.deps.apps.source(app.id) };
   }
 
   /** The credentials to try, in order: the active source, then the other one when fallback is on. */
   private credentials(p: Prepared, config: Config): Credential[] {
+    if (p.evidence) {
+      if (p.method !== "GET" || config.activeSource !== "app") {
+        throw new ProxyError("denied", "Evidence requires a read through the selected GitHub App. Stop and report. Do not retry.");
+      }
+      return [this.appCredential(p)];
+    }
     if (p.via) return [this.appCredential(p)];
     const gh = this.ghCredential();
     const app = this.appCredential(p);
@@ -408,6 +425,12 @@ export class GithubProxy {
           lastLimit = { cred, until: out.until };
           continue;
         }
+        if (p.evidence && p.retainEvidenceCheck) {
+          const { key, evidenceIdentity } = cred;
+          if (!evidenceIdentity) throw new ProxyError("denied", "Missing evidence identity.");
+          // Retain the exact read classification and App identity, never the token.
+          p.retainEvidenceCheck(JSON.stringify(p.classified), () => this.checkEvidencePolicy(p, evidenceIdentity, key));
+        }
         return out.response;
       } catch (error) {
         if (error instanceof AuthError) {
@@ -424,6 +447,25 @@ export class GithubProxy {
 
   private fromEntry(entry: CacheEntry, served: ProxyResponse["served"], source: SourceId | null, cred: Credential): ProxyResponse {
     return { status: entry.status, data: parseBody(entry.body, entry.contentType), served, link: entry.link, etag: entry.etag, contentType: entry.contentType, source, app: cred.app };
+  }
+
+  // Host authority and the proxy's own owner, read and installation policy can change independently.
+  // No await is allowed between this check and dispatch. A changed policy never selects a fallback.
+  private confirmEvidence(p: Prepared, cred: Credential): void {
+    if (!p.evidence) return;
+    if (!p.beforeEvidenceRead || !cred.evidenceIdentity) throw new ProxyError("denied", "Missing evidence authority.");
+    p.beforeEvidenceRead(cred.evidenceIdentity);
+    this.checkEvidencePolicy(p, cred.evidenceIdentity, cred.key);
+  }
+
+  private checkEvidencePolicy(p: Prepared, identity: string, key: string): void {
+    const verdict = this.judge(p.classified);
+    if (!verdict.allowed) throw new ProxyError("denied", verdict.message, null, null, { rule: verdict.rule, action: verdict.action });
+    const [current] = this.credentials(p, this.deps.config());
+    if (current.source !== "app" || current.key !== key || current.evidenceIdentity !== identity ||
+        current.problem || current.token?.configured() !== true) {
+      throw new ProxyError("denied", "Evidence authorization changed. Stop and report. Do not retry.");
+    }
   }
 
   private async send(cred: Credential, p: Prepared, readEntry: () => CacheEntry | undefined, key: string, pace: () => Promise<void>, reportLimit?: (detail: string) => void): Promise<{ kind: "ok"; response: ProxyResponse } | { kind: "limited"; until: number }> {
@@ -452,7 +494,11 @@ export class GithubProxy {
           throw new ProxyError("auth", "App token unavailable");
         }
         p.publication.token(null);
-      } else token = await tokenSource.token();
+      } else {
+        this.confirmEvidence(p, cred);
+        token = await tokenSource.token();
+        this.confirmEvidence(p, cred);
+      }
       await pace();
       const cooldown = this.deps.tracker.blockedUntil(cred.key, p.resource);
       if (cooldown !== null) return { kind: "limited", until: cooldown };
@@ -475,17 +521,20 @@ export class GithubProxy {
         p.publication.dispatch();
         p.publication.check();
       }
+      this.confirmEvidence(p, cred);
       try {
-        res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.publication ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
+        res = await this.deps.fetch(p.url, { method: p.method, headers, ...(p.publication || p.evidence ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
       } catch (error) { throw transport(error); }
+      this.confirmEvidence(p, cred);
       const now = this.clock();
       try { text = res.status === 304 ? "" : await res.text(); }
       catch (error) { throw transport(error); }
       p.publication?.check();
+      this.confirmEvidence(p, cred);
       const reading = parseRateLimit(res.headers, now);
       this.deps.tracker.record(cred.key, reading && { ...reading, resource: res.headers.get("x-ratelimit-resource") ?? p.resource });
 
-      if (!p.publication && res.status === 401 && attempt === 0) {
+      if (!p.publication && !p.evidence && res.status === 401 && attempt === 0) {
         tokenSource.invalidate();
         continue;
       }
@@ -517,7 +566,7 @@ export class GithubProxy {
         // A write changes what the reads of that repo (or account) will say, whoever asked.
         for (const fragment of p.invalidates ?? (p.classified.repo ? [`/repos/${p.classified.repo}`] : [])) this.deps.cache.invalidate(fragment);
       }
-      return { kind: "ok", response: { status: res.status, data: parseBody(text, contentType), served: "upstream", link: res.headers.get("link"), etag: res.headers.get("etag"), contentType, source: cred.source, app: cred.app } };
+      return { kind: "ok", response: { status: res.status, data: parseBody(text, contentType), served: "upstream", link: res.headers.get("link"), etag: res.headers.get("etag"), contentType, source: cred.source, app: cred.app, ...(p.evidence ? { evidenceIdentity: cred.evidenceIdentity } : {}) } };
     }
     throw new ProxyError("auth", `GitHub rejected the credentials of the ${cred.label} (HTTP 401). Ask the user to check GitHub Proxy → Auth.`, 401);
   }

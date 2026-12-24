@@ -35,6 +35,9 @@ export function repoFromRemote(url: string): string {
 
 export interface ToolsDeps {
   publisher?: import("./publication").Publisher;
+  /** Bound by the host for one evidence invocation. Never taken from tool arguments. */
+  beforeEvidenceRead?: (provider?: string) => void;
+  retainEvidenceCheck?: CallContext["retainEvidenceCheck"];
   proxy: GithubProxy;
   /** Appends the "use these tools, not gh/curl" sentence to every description. */
   softRule: boolean;
@@ -105,7 +108,8 @@ export function createKit(deps: ToolsDeps): Kit {
   const suffix = deps.softRule ? " Use this instead of the gh CLI or curl." : "";
 
   const makeCall = (ctx: AgentToolContext, name: string): Call => ({
-    ctx: { agentId: ctx.agent.id, agentTitle: ctx.agent.title ?? ctx.agent.id, tool: name },
+    ctx: { agentId: ctx.agent.id, agentTitle: ctx.agent.title ?? ctx.agent.id, tool: name,
+      beforeEvidenceRead: deps.beforeEvidenceRead, retainEvidenceCheck: deps.retainEvidenceCheck },
     async repo(given) {
       const value = (given ?? "").trim() || repoFromRemote(await remoteOf(ctx.agent.cwd));
       if (!value.includes("/") && !/\s/.test(value)) throw new ProxyError("invalid", "Pass repo as owner/name (it could not be inferred from the working directory).");
