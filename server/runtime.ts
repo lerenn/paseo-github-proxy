@@ -20,7 +20,9 @@ import { WebhookReceiver, WebhookServer } from "./webhook";
 
 export const nodeFetch: FetchFn = async (url, init) => {
   const res = await fetch(url, { method: init.method, headers: init.headers, ...(init.redirect ? { redirect: init.redirect } : {}), ...(init.body !== undefined ? { body: init.body } : {}), signal: AbortSignal.timeout(30_000) as never });
-  return { status: res.status, headers: res.headers, text: () => res.text() };
+  return { status: res.status, headers: res.headers, text: () => res.text(),
+    originalBytes: () => res.url === url && !res.redirected && res.body
+      ? res.body as unknown as AsyncIterable<Uint8Array> : null };
 };
 
 /** Everything the server entry wires together. */

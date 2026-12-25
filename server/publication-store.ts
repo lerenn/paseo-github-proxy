@@ -20,6 +20,7 @@ const stopped = z.strictObject({
 export type Stop = Omit<z.infer<typeof stopped>, "binding"|"previous">;
 
 export interface Publication {
+  readonly binding: string;
   approval: Approval;
   source(): Buffer;
 
@@ -174,7 +175,7 @@ export function publicationStore(roots: Locations, now: () => number, operatorUi
       }
     }
     return {
-      approval, diagnostic,
+      approval, binding, diagnostic,
       confirm() { requireProof(!inspection); current(); return observed; },
       snapshot() {
         // A second handle can move both stores between two valid scans.

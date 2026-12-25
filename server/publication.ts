@@ -1,8 +1,10 @@
 import { z } from "zod";
 import type { Action } from "../shared/actions";
 import { ProxyError } from "./proxy";
-import { requestSchema, requireProof, verifySource } from "./publication-source";
-import type { PublicationStore, Stage, Stop } from "./publication-store";
+import { digest, requestSchema, requireProof, verifySource } from "./publication-source";
+import { isDeepStrictEqual } from "node:util";
+import { withIssuer, publicationInput, ProtocolFailure, type Publisher } from "./publication-host";
+import type { Stage, Stop } from "./publication-store";
 import type { Kit } from "./toolkit";
 
 const refSchema = z.object({ref: z.string(), object: z.object({type: z.literal("commit"), sha: z.string()})});
@@ -16,29 +18,23 @@ const objectSchema = z.object({sha: z.string()});
 const read: Action[] = ["read", "generic_api_read"];
 const write: Action[] = [...read, "generic_api_write", "create_branch", "write_file"];
 
-export interface Publisher {
-  store: PublicationStore;
-  lifetime: AbortSignal;
-  now: () => number;
-}
-
 export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
   return tool("github_publish_commit",
     "Create one new unprotected topic for a reviewed local commit by approved operation ID. " +
-    "Status reads local receipts. Reconcile checks current remote evidence without writing. Never repeat a publication.",
-    requestSchema, async (input, ctx, call) => {
+    "Preflight checks local dependencies without an operation ID and never authorizes a write. Status reads local receipts. Reconcile checks current remote evidence without writing. Never repeat a publication.",
+    publicationInput, (input, ctx, call) => withIssuer(publisher, ctx, publicationInput.parse(input),
+      (a, writing) => proxy.publicationGuard(a, writing ? write : read), async (store, expected, fence) => {
       let phase = "admission";
       let delivery: Stop["delivery"] = "local";
       let saveStop: ((detail: Stop) => void) | undefined;
-      let pending = false;
-      let consumed = false;
       let operation = "";
       try {
         const request = requestSchema.parse(input);
         operation = request.operation;
         const publishing = request.action === "publish";
-        const record = publisher.store.open(operation, request.action === "status");
-        const a = record.approval;
+        const record = store.open(operation);
+        requireProof(isDeepStrictEqual(record.approval, expected) && record.binding === digest(JSON.stringify(expected)));
+        const a = expected;
         const caller = () => requireProof(!ctx.signal.aborted && !publisher.lifetime.aborted &&
           ctx.agent.id === a.agentId && ctx.agent.workspaceId === a.workspaceId);
         caller();
@@ -47,12 +43,7 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         const initial = record.snapshot();
         let last = initial.last;
         const result = () => ({operation, last: last ?? "unused", head: a.head, tree: a.tree,
-          outcome: last === "verified" ? "verified" : last ? "unknown" : "unused"});
-        if (request.action === "status") {
-          authorize();
-          caller();
-          return JSON.stringify({...result(), stopped: initial.stopped});
-        }
+          outcome: last === "verified" ? "verified" as const : "unknown" as const});
         const stopped = initial.stopped;
 
         function check() {
@@ -75,11 +66,10 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
           check();
           const response = await proxy.rest(call.ctx, {
             path: path + suffix, method: body ? "POST" : "GET", body, actions: body ? write : read,
-            publication: {check, token(stage) { phase = stage ?? name; }, dispatch() {
+            publication: {send: fence, check, token(stage) { phase = stage ?? name; }, dispatch() {
               if (intent) {
                 record.append(intent);
                 last = intent;
-                pending = true;
               }
               delivery = "dispatch-intent";
             }},
@@ -126,10 +116,10 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
               exactCommit(await send("read-commit", "/git/commits/" + a.head));
             }
             check();
-            return JSON.stringify({...result(), observation: isTree ? "matching-tree" : "matching-commit"});
+            return {...result(), observation: isTree ? "matching-tree" : "matching-commit"};
           }
           await evidence();
-          return JSON.stringify({...result(), observation: "matching-ref-and-commit"});
+          return {...result(), observation: "matching-ref-and-commit"};
         }
         requireProof(!last);
         phase = "source";
@@ -137,7 +127,6 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         phase = "claim";
         check();
         record.consume();
-        consumed = true;
         saveStop = record.stop;
         last = "claim";
 
@@ -153,7 +142,6 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
           check();
           record.append(stage);
           last = stage;
-          pending = false;
         }
         await eligible();
         const tree = objectSchema.parse(await send("tree", "/git/trees", source.tree, "tree-intent"));
@@ -168,18 +156,18 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         await evidence();
         accept("verified");
         check();
-        return JSON.stringify(result());
+        return result();
       } catch (error) {
         const e = error instanceof ProxyError ? error : null;
         const rule = e?.denial ? e.denial.rule ?? "default policy" : undefined;
         const reason = e?.kind === "http" && e.status === null ? (e.message === "Timeout" ? "timeout" : "transport") : !e || e.kind === "invalid" ? "proof-or-storage" : e.kind;
         const detail: Stop = {phase, delivery, reason, http:e?.status ?? undefined};
         try { saveStop?.(detail); } catch { /* Missing or split receipts remain spent and require operator reconciliation. */ }
-        throw new ProxyError(e?.kind ?? "invalid", JSON.stringify({
-          operation, phase, delivery, outcome: pending || consumed ? "unknown" : "stopped",
+        throw new ProtocolFailure(e?.kind ?? "invalid", JSON.stringify({
+          operation, phase, delivery, outcome: "unknown",
           reason, rule, http: e?.status ?? undefined,
           instruction: "Stop. Do not retry. Preserve receipts for reconciliation.",
         }));
       }
-    });
+    }));
 }

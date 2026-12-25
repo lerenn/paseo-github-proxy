@@ -34,7 +34,7 @@ export function repoFromRemote(url: string): string {
 }
 
 export interface ToolsDeps {
-  publisher?: import("./publication").Publisher;
+  publisher?: import("./publication-host").Publisher;
   /** Bound by the host for one evidence invocation. Never taken from tool arguments. */
   beforeEvidenceRead?: (provider?: string) => void;
   retainEvidenceCheck?: CallContext["retainEvidenceCheck"];

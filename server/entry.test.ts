@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import contribute from "../index.server";
+import contribute, { createProxy } from "../index.server";
 import { clientApiStatusRpc, clientTokenRpc, activityRpc, appCredentialsClearRpc, appCredentialsSaveRpc, subscriptionsRpc, webhookSecretRpc, webhookStatusRpc, configGetRpc, configSaveRpc, dryRunRpc, overviewRpc, sourceCheckRpc } from "../shared/contracts";
 import { defaultConfig, presetPolicy } from "../shared/config";
 import { HARD_RULE_MESSAGE } from "./hardrule";
@@ -23,14 +23,14 @@ afterEach(() => {
 });
 
 /** A fake host: records what the plugin registers, so the wiring is exercised without a daemon. */
-function load() {
+function load(entry = contribute) {
   const handlers = new Map<string, (input: any) => any>();
   const hooks = new Map<string, (payload: any, ctx: any) => any>();
   const server = {
     handle: (contract: { name: string }, fn: (input: any) => any) => handlers.set(contract.name, fn),
     addHook: (name: string, fn: (payload: any, ctx: any) => any) => hooks.set(name, fn),
   } as never;
-  const cleanup = contribute(server);
+  const cleanup = entry(server);
   const rpc = async (contract: { name: string }, input: unknown = {}) => handlers.get(contract.name)!(input);
   return { handlers, hooks, rpc, cleanup };
 }
@@ -38,6 +38,22 @@ function load() {
 const request = (extra: object = {}) => ({ agentId: "a", workspaceId: null, provider: "claude", cwd: "/x", reason: "create", purpose: "interactive", title: null, labels: {}, metadata: {}, background: false, tools: [], env: {}, mcpServers: {}, ...extra });
 
 describe("server entry", () => {
+  it("exposes local preflight with the optional host only on the chosen runtime", async () => {
+    const resolve = vi.fn(() => ({ missing: "decision_custody" as const }));
+    for (const [entry, blocker] of [[contribute, "issuer_unbound"], [createProxy(undefined, { resolve }), "decision_custody"]] as const) {
+      const { hooks, cleanup } = load(entry);
+      try {
+        const session = await hooks.get("agent.open.before")!({ request: request() }, {});
+        const tool = session.tools.find((t: {name: string}) => t.name === "github_publish_commit");
+        const result = await tool.execute(tool.input.parse({action:"preflight"}), {
+          agent: {id:"agent", workspaceId:"workspace"}, signal:new AbortController().signal,
+        });
+        expect(JSON.parse(result.text)).toMatchObject({ready:false, blocker, publisher_write:"unknown"});
+      } finally { cleanup(); }
+    }
+    expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
   it("registers every RPC and the session-open hook", () => {
     const { handlers, hooks } = load();
     expect([...handlers.keys()].sort()).toEqual(

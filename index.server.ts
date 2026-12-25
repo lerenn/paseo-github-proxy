@@ -1,3 +1,6 @@
+import { bindReadOwner } from "./server/read-owner";
+import type { ProxyOwner, ReadScope } from "./server/read-port";
+export type { ProxyOwner, ReadScope, ReadBinding, ReadInput, ReadReceipt, ReadPort } from "./server/read-port";
 import { evidenceSessionTool, type EvidenceController } from "./server/evidence-session";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -27,7 +30,9 @@ import { discoverOwners, discoverRepos } from "./server/discovery";
 import { createHardRuleHandler } from "./server/hardrule";
 import { clientEnv, gitCredentialsAvailable } from "./server/clientapi";
 import { createRuntime, nodeFetch } from "./server/runtime";
-import { buildTools, SOFT_RULE_METADATA_KEY, SOFT_RULE_PROMPT, withSoftRule } from "./server/tools";
+import type { PublicationHost } from "./server/publication-host";
+export type { PublicationHost, PublicationIssuer, PublicationLease } from "./server/publication-host";
+import { createToolRegistry, SOFT_RULE_METADATA_KEY, SOFT_RULE_PROMPT, withSoftRule } from "./server/tools";
 
 const hostAppend = (request: object): string[] => {
   const value = (request as { appendSystemPrompt?: string[] }).appendSystemPrompt;
@@ -40,6 +45,15 @@ export default function contribute(server: PluginServerContext) {
 
 // Only a trusted embedding host may supply a controller. The standalone loader never does.
 export function contributeWithEvidence(server: PluginServerContext, controller?: EvidenceController) {
+  return install(server, controller);
+}
+
+/** Optional embedding hook. The standalone loader never looks up an owner. */
+export function createProxy<S extends ReadScope = ReadScope>(owner?: ProxyOwner<S>, issuer?: PublicationHost) {
+  return (server: PluginServerContext) => install(server, undefined, owner, issuer);
+}
+
+function install<S extends ReadScope>(server: PluginServerContext, controller?: EvidenceController, owner?: ProxyOwner<S>, issuer?: PublicationHost) {
   const rt = createRuntime();
   let active = true;
   const removers: (() => void)[] = [];
@@ -53,7 +67,7 @@ export function contributeWithEvidence(server: PluginServerContext, controller?:
     } finally { rt.dispose(); }
   }
   try {
-    configure(server, rt, removers, () => active, controller);
+    configure(server, rt, removers, () => active, controller, owner, issuer);
   } catch (error) {
     dispose();
     throw error;
@@ -61,8 +75,13 @@ export function contributeWithEvidence(server: PluginServerContext, controller?:
   return dispose;
 }
 
-function configure(server: PluginServerContext, rt: ReturnType<typeof createRuntime>,
-  removers: (() => void)[], active: () => boolean, controller?: EvidenceController) {
+function configure<S extends ReadScope>(server: PluginServerContext, rt: ReturnType<typeof createRuntime>,
+  removers: (() => void)[], active: () => boolean, controller?: EvidenceController, owner?: ProxyOwner<S>, issuer?: PublicationHost) {
+  const registry = createToolRegistry({
+    proxy: rt.proxy, softRule: false, subscriptions: rt.subscriptions,
+    publisher: { issuer, store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now },
+    onContext: (p) => rt.capturePaseo(p),
+  });
 
   // Paseo before 0.17 has no `appendSystemPrompt` on session open, so with the soft rule on, a new agent also gets the
   // instruction in its saved system prompt (the way paseo-mail does) and a metadata mark. Every host: the mark keeps
@@ -100,7 +119,7 @@ function configure(server: PluginServerContext, rt: ReturnType<typeof createRunt
     return {
       ...request,
       ...(env ? { env: { ...request.env, ...env } } : {}),
-      tools: [...request.tools, ...buildTools({ proxy: rt.proxy, publisher: { store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now }, softRule: forbidRawGithub, subscriptions: rt.subscriptions, onContext: (p) => rt.capturePaseo(p) }), ...(evidence ? [evidence] : [])],
+      tools: [...request.tools, ...registry.agentTools(forbidRawGithub), ...(evidence ? [evidence] : [])],
       ...(forbidRawGithub && !saved ? { appendSystemPrompt: [...hostAppend(request), SOFT_RULE_PROMPT] } : {}),
     };
   }));
@@ -218,4 +237,5 @@ function configure(server: PluginServerContext, rt: ReturnType<typeof createRunt
   void rt.webhooks.apply(rt.store.get().webhooks);
   void rt.clientApi.apply(rt.store.get().clientApi);
   rt.ensureHelper();
+  if (owner) removers.push(bindReadOwner(rt, owner, registry));
 }

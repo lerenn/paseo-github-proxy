@@ -8,6 +8,8 @@ export type FetchFn = (url: string, init: { method: string; headers: Record<stri
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
+  /** Only the original stream from the requested URL can supply a read receipt. */
+  originalBytes?(): AsyncIterable<Uint8Array> | null;
 }>;
 
 export const defaultExec: ExecFn = (file, args) =>
