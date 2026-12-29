@@ -335,11 +335,14 @@ export function EventBars({ theme, series, height = 56 }: { theme: Theme; series
   );
 }
 
-export function Stat({ theme, label, value, hint, tone = "neutral" }: { theme: Theme; label: string; value: string; hint?: string; tone?: Tone }) {
+export function Stat({ theme, label, value, hint, help, tone = "neutral" }: { theme: Theme; label: string; value: string; hint?: string; help?: string; tone?: Tone }) {
   return (
     <View style={{ flexGrow: 1, flexBasis: 140, gap: 3, padding: 14, borderRadius: 12, backgroundColor: theme.colors.surface1, borderWidth: 1, borderColor: theme.colors.border }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.6 }}>{label}</Text>
-      <Text style={{ color: tone === "neutral" ? theme.colors.foreground : toneColor(theme, tone), fontSize: 26, fontWeight: "700" }}>{value}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+        <Text style={{ color: tone === "neutral" ? theme.colors.foreground : toneColor(theme, tone), fontSize: 26, fontWeight: "700" }}>{value}</Text>
+        {help ? <InfoBadge theme={theme} title={label} help={help} /> : null}
+      </View>
       {hint ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{hint}</Text> : null}
     </View>
   );

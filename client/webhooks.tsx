@@ -1,15 +1,16 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { WEBHOOK_EVENTS, WEBHOOK_PATH, webhookListenerUrl, type AppCredentialsView, type Config } from "../shared/config";
 import { clock } from "./format";
-import { Banner, BannerText, Button, Card, Field, InfoHeading, Muted, Pill, Stat, Toggle, type Theme } from "./ui-kit";
+import { Banner, BannerText, Button, Card, Field, InfoHeading, InfoRow, Muted, Pill, Stat, Toggle, type Theme } from "./ui-kit";
 import { useSubscriptions, useWebhookStatus, type useConfigData } from "./data";
 
 type ConfigData = ReturnType<typeof useConfigData>;
 
 /** The optional webhook listener: off by default. Settings, state, counters and the URL to give to GitHub. */
 export function WebhooksCard({ theme, config, apps, data }: { theme: Theme; config: Config; apps: AppCredentialsView[]; data: ConfigData }) {
+  const [showSetup, setShowSetup] = useState(false);
   const status = useWebhookStatus().data;
   const hooks = config.webhooks;
   const set = (patch: Partial<Config["webhooks"]>) => data.change((c) => ({ ...c, webhooks: { ...c.webhooks, ...patch } }));
@@ -18,12 +19,18 @@ export function WebhooksCard({ theme, config, apps, data }: { theme: Theme; conf
   return (
     <Card theme={theme}>
       <InfoHeading theme={theme} icon="Webhook" title="Webhooks" help="GitHub events refresh cached data and wake subscribed agents. Without webhooks, cached reads expire according to the cache TTL in Policy." />
-      <Toggle theme={theme} value={hooks.enabled} onChange={(v) => set({ enabled: v })} label="Receive GitHub webhooks" hint="Each GitHub App needs a webhook secret to verify deliveries." />
+      <InfoRow theme={theme} title="Receive GitHub webhooks" help="Each GitHub App needs a webhook secret to verify deliveries.">
+        <Toggle theme={theme} value={hooks.enabled} onChange={(v) => set({ enabled: v })} label="Receive GitHub webhooks" />
+      </InfoRow>
       {hooks.enabled ? (
         <View style={{ gap: 12 }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
             <Field theme={theme} label="Port" value={String(hooks.port)} onCommit={(t) => { const n = Number(t); if (Number.isInteger(n) && n >= 1 && n <= 65535) set({ port: n }); }} placeholder="8787" />
-            <Field theme={theme} label="Bind address" value={hooks.bind} onCommit={(t) => { if (t.trim()) set({ bind: t.trim() }); }} placeholder="0.0.0.0" hint="0.0.0.0 (default) listens on every interface: needed behind a Kubernetes Service or a tunnel in another container, and protected by the per-App signature on every delivery. 127.0.0.1 keeps it on this machine only: use it when the tunnel or proxy runs on the same host. Do not expose /healthz publicly." />
+            <View style={{ flex: 1, minWidth: 182 }}>
+              <InfoRow theme={theme} title="Bind address" help="Use 0.0.0.0 (default) to listen on all interfaces for a Kubernetes Service or a tunnel in another container. Use 127.0.0.1 for a proxy on this machine. Keep /healthz private.">
+                <Field theme={theme} label="Bind address" value={hooks.bind} onCommit={(t) => { if (t.trim()) set({ bind: t.trim() }); }} placeholder="0.0.0.0" />
+              </InfoRow>
+            </View>
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
             <Pill theme={theme} label={status?.listening ? "Listening" : "Not listening"} tone={status?.listening ? "good" : "warn"} />
@@ -33,14 +40,21 @@ export function WebhooksCard({ theme, config, apps, data }: { theme: Theme; conf
           {status && status.appsWithSecret === 0 ? <Banner theme={theme} tone="warn" icon="TriangleAlert"><BannerText theme={theme}>No GitHub App has a webhook secret yet, so every delivery is refused. Open an App above and generate one.</BannerText></Banner> : null}
           {apps.length === 0 ? <Muted theme={theme}>Webhooks are verified against a GitHub App's secret: add a GitHub App first.</Muted> : null}
           <View style={{ gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>Payload URL to give GitHub</Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>Payload URL to give GitHub</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="Webhook setup instructions" accessibilityState={{ expanded: showSetup }} onPress={() => setShowSetup((open) => !open)} style={{ padding: 8 }}>
+                <Icon name="Info" size={18} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
             <Text selectable style={{ color: theme.colors.foreground, fontSize: 13, fontFamily: "monospace" }}>{`https://<your public host>${WEBHOOK_PATH}`}</Text>
-            <Muted theme={theme}>{`The listener itself is at ${localUrl} (health check: /healthz). GitHub can only reach a public URL: put a tunnel or reverse proxy (for example cloudflared) in front that forwards to it. The plugin does not create one. In the App's settings set the Webhook URL to that address, the secret to the one generated here, content type application/json, and subscribe the App to these events: ${WEBHOOK_EVENTS.join(", ")}.`}</Muted>
+            {showSetup ? (
+              <Muted theme={theme}>{`Forward the public HTTPS URL to ${localUrl} using a tunnel or reverse proxy. The plugin does not create one. Keep /healthz private.\n\nIn the GitHub App settings, enter the public webhook URL and the generated secret. Choose application/json and subscribe to these events\n${WEBHOOK_EVENTS.join(", ")}.`}</Muted>
+            ) : null}
           </View>
           {c ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
               <Stat theme={theme} label="Accepted" value={String(c.accepted)} tone="good" />
-              <Stat theme={theme} label="Ignored" value={String(c.ignored)} hint="pings and unused events" />
+              <Stat theme={theme} label="Ignored" value={String(c.ignored)} help="Includes pings and unused events." />
               <Stat theme={theme} label="Duplicates" value={String(c.duplicate)} />
               <Stat theme={theme} label="Bad signature" value={String(c.badSignature)} tone={c.badSignature ? "warn" : "neutral"} />
               <Stat theme={theme} label="Wrong owner" value={String(c.badOwner)} tone={c.badOwner ? "warn" : "neutral"} />
