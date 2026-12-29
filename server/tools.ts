@@ -1,6 +1,10 @@
+import { reviewedChecks } from "./reviewed-checks";
 import { prepareRegistry, type NamedRegistry } from "./named-tools";
 import { publicationTool } from "./publication";
-import { PR_STATE_QUERY, confirmsUnqueued, mergeStatus } from "./mergequeue";
+import { GET_PR_QUEUE_QUERY, verifiedQueue } from "./mergequeue";
+import { queueGuard, queueRead } from "./reviewed-queue";
+import { matchesRepo, matchesUrl, readEvidence } from "./read-evidence";
+import { continuation } from "./pr-evidence";
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ACTIONS, ACTION_INFO } from "../shared/actions";
@@ -10,7 +14,7 @@ import { prTools } from "./tools-pr";
 import { eventTools } from "./tools-events";
 import { repoTools } from "./tools-repo";
 import { parseOwner, parseRepo } from "./path";
-import { clip, clipText, createKit, guard, issue, page, pagination, pr, repoField, served, type ToolsDeps } from "./toolkit";
+import { clip, clipText, createKit, guard, issue, MAX_CHARS, page, pagination, pr, repoField, served, type ToolsDeps } from "./toolkit";
 
 export { repoFromRemote, type ToolsDeps } from "./toolkit";
 
@@ -44,6 +48,87 @@ function permissionEvidence(response: ProxyResponse, permissions: unknown) {
     installation_grants: "unknown",
     publisher_write: "unknown",
   };
+}
+
+const oid = z.string().regex(/^(?!0{40}$)[a-f0-9]{40}$/);
+// An open PR can have a test merge SHA. Only a confirmed merge identifies the actual commit.
+const mergeEvidence = z.discriminatedUnion("merged", [
+  z.object({ state: z.literal("closed"), merged: z.literal(true), merged_at: z.iso.datetime(), merge_commit_sha: oid }),
+  z.object({ state: z.enum(["open", "closed"]), merged: z.literal(false), merged_at: z.null() }),
+]);
+
+function agrees(value: unknown, pin: unknown) {
+  return value === undefined || value === pin;
+}
+
+function consistentMerge(m: Record<string, any>) {
+  if (!mergeEvidence.safeParse(m).success || !agrees(m.mergedAt, m.merged_at)) return false;
+  if (!m.merged) return agrees(m.mergeCommit, null) && agrees(m.mergeCommitSha, null);
+  if (!agrees(m.mergeCommitSha, m.merge_commit_sha)) return false;
+  return m.mergeCommit === undefined ||
+    (readEvidence.safeParse(m.mergeCommit).success && m.mergeCommit.oid === m.merge_commit_sha);
+}
+
+function matchingLinks(row: Record<string, any>, api: string, html: string) {
+  return matchesUrl(row.url, api) && matchesUrl(row._links?.self?.href, api) &&
+    matchesUrl(row.html_url, html) && matchesUrl(row._links?.html?.href, html);
+}
+
+function matchingPull(m: Record<string, any>, repo: string, number: number, reviewed: boolean, withReviews: boolean) {
+  const { head, base } = m;
+  if ((reviewed || withReviews || base?.repo?.full_name !== undefined) && !matchesRepo(base?.repo, repo)) return false;
+  if (reviewed && head?.repo && (!matchesRepo(head.repo, repo) || !agrees(head.repo.id, base?.repo?.id))) return false;
+  if ((reviewed || head?.sha !== undefined) && !oid.safeParse(head?.sha).success) return false;
+  if (base?.sha !== undefined && !oid.safeParse(base.sha).success) return false;
+  return m.number === number &&
+    matchingLinks(m, `https://api.github.com/repos/${repo}/pulls/${number}`, `https://github.com/${repo}/pull/${number}`) &&
+    agrees(m.pull_request_id, m.node_id) && agrees(m.head_repository_id, head?.repo?.id) && agrees(m.base_repository_id, base?.repo?.id) &&
+    agrees(m.head_sha, head?.sha) && agrees(m.headRefOid, head?.sha) && agrees(m.headRefName, head?.ref) &&
+    agrees(m.base_sha, base?.sha) && agrees(m.baseRefOid, base?.sha) && agrees(m.baseRefName, base?.ref);
+}
+
+const mergeability = z.object({
+  mergeable: z.boolean().nullish(), mergeable_state: z.string().nullish(), mergeStateStatus: z.string().optional(),
+}).refine(m => {
+  const state = m.mergeable_state?.toLowerCase();
+  if (m.mergeStateStatus !== undefined && m.mergeStateStatus.toLowerCase() !== state) return false;
+  if (m.mergeable !== true || m.mergeable_state === undefined) return true;
+  // A blocked state alone says nothing about conflicts. Dirty or unknown cannot support a positive answer.
+  return ["clean", "blocked", "behind", "unstable", "has_hooks", "draft"].includes(state ?? "");
+});
+
+const reviewIdentity = readEvidence.extend({
+  id: z.number().int().positive(), user: z.object({ login: z.string().regex(/^\S+$/) }), state: z.string().min(1),
+  submitted_at: z.iso.datetime(), commit_id: oid,
+});
+
+// Keep the existing array. A valid final page alone cannot attest the preceding pages.
+function reviewPage(response: ProxyResponse, pg: number, size: number, repo: string, number: number, baseRepoId: unknown) {
+  if (response.status !== 200 || response.served !== "upstream" || !Array.isArray(response.data) ||
+      response.data.length > size || response.link === "" || response.data.some(v => v == null))
+    throw new ProxyError("http", "Incomplete review page. Stop and report. Do not retry.");
+  const pull = `https://api.github.com/repos/${repo}/pulls/${number}`;
+  const collection = pull + "/reviews";
+  // GitHub may use the base repository's numeric ID in Link headers, including for forks.
+  const collections = [collection];
+  if (typeof baseRepoId === "number" && Number.isSafeInteger(baseRepoId) && baseRepoId > 0)
+    collections.push(`https://api.github.com/repositories/${baseRepoId}/pulls/${number}/reviews`);
+  const chain: { last?: number } = {};
+  const more = continuation(response.link, pg, chain, { maxPage: Number.MAX_SAFE_INTEGER, reviews: { collections, perPage: size } });
+  const consistent = response.data.every(v => reviewIdentity.safeParse(v).success &&
+    matchesUrl(v.pull_request_url, pull) && matchesUrl(v._links?.pull_request?.href, pull) &&
+    matchingLinks(v, collection + "/" + v.id, `https://github.com/${repo}/pull/${number}#pullrequestreview-${v.id}`));
+  const reviews = response.data.map(v => ({
+    id: v.id, user: v.user?.login, state: v.state, body: v.body, submitted_at: v.submitted_at, commit_id: v.commit_id ?? null,
+  }));
+  const valid = consistent && new Set(reviews.map(r => r.id)).size === reviews.length && (pg === 1 || reviews.length > 0) &&
+    (!more || reviews.length === size);
+  // A full page without a next link is ambiguous unless a previous page supplied its last-page number.
+  const hasMore = more || (reviews.length < size ? false : null);
+  return { reviews, reviews_pagination: {
+    page: pg, per_page: size, next_page: more ? pg + 1 : null, last_page: chain.last ?? null,
+    has_more: hasMore, page_complete: valid, complete: valid && pg === 1 && hasMore === false, served: response.served,
+  } };
 }
 
 /** Builds the agent tools. Rebuilt for each session, so the description reflects the soft rule at that moment. */
@@ -103,42 +188,80 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
 
     tool(
       "github_get_pr",
-      "Get one pull request, including merged, merged_at, auto_merge ({enabled, method, enabled_by}) and, when it is in a merge queue, merge_queue ({state QUEUED|AWAITING_CHECKS|MERGEABLE|UNMERGEABLE|LOCKED, position, estimated_time_to_merge, failing_check?}): one call tells you whether a queued pull request merged, so poll with this, or wake on github_subscribe (merge_queue_destroyed, pr_merged). Use include to also fetch its changed files, commits, reviews, comments, review threads (with the thread ids github_pr_manage resolves) or the raw unified diff.",
-      z.object({ repo: repoField, number: z.number().int(), include: z.array(z.enum(["files", "commits", "reviews", "comments", "threads", "diff"])).optional() }),
-      async ({ repo, number, include }, _ctx, c) => {
+      "Get one pull request, including merged, merged_at, merge_commit_sha for a confirmed merge, auto_merge and merge_queue (state, position, estimated_time_to_merge, failing_check). " +
+      "For reviewed queue operations set reviewed_queue=true. Only reviews may be included. Require mergeable=true for admission (false or null means stop) and the same queue_binding on every page, enqueue and dequeue. " +
+      "Compare fresh merge_queue.queue_entry_id, merge_queue.queue_id and PR pins to the enqueue receipt. UNKNOWN means stop. " +
+      "Use include for files, commits, reviews, comments, threads or diff. Reviews include commit_id. " +
+      "Read page 1 onward with fixed per_page and unchanged pins. Check reviews_pagination.page_complete and next_page. " +
+      "complete means this response covers all reviews. A null has_more needs a matching earlier last_page. Stop on missing or conflicting evidence.",
+      z.object({ repo: repoField, number: z.number().int(), include: z.array(z.enum(["files", "commits", "reviews", "comments", "threads", "diff"])).optional(),
+        reviewed_queue: z.boolean().optional().describe("Use the explicitly mapped GitHub App installation and return queue_binding. Only reviews may be included."),
+        page: page.page.describe("Review page, starting at 1."), per_page: page.per_page.describe("Reviews per page, default 100.") }),
+      async ({ repo, number, reviewed_queue, include, page: pg = 1, per_page = 100 }, ctx, c) => {
+        if (reviewed_queue && (number <= 0 || include?.some(item => item !== "reviews")))
+          throw new ProxyError("invalid", "Reviewed queue reads need a positive PR number and allow only reviews. Do not retry.");
+        const queue = reviewed_queue ? queueGuard(c, ctx, null) : undefined;
         const target = await c.repo(repo);
         const base = `/repos/${target}/pulls/${number}`;
-        const main = await get(c, base);
-        const out: Record<string, unknown> = { ...pr(main.data as any), body: (main.data as any).body, additions: (main.data as any).additions, deletions: (main.data as any).deletions, changed_files: (main.data as any).changed_files, head_sha: (main.data as any).head?.sha };
+        const main = await proxy.rest(c.ctx, { method: "GET", path: base, actions: ["read"], fresh: true, queue });
+        const queue_binding = queue?.verified(main);
         const m = main.data as any;
+        if (main.link !== null || !readEvidence.safeParse(m).success)
+          throw new ProxyError("http", "Incomplete pull request response. Stop and report. Do not retry.");
+        const withReviews = !!include?.includes("reviews");
+        if ((queue || withReviews || m.merged === true) && !matchingPull(m, target, number, !!queue, withReviews))
+          throw new ProxyError("http", "Pull request target or head mismatch. Stop and report. Do not retry.");
+        if (queue && !mergeability.safeParse(m).success)
+          throw new ProxyError("http", "Invalid or conflicting mergeability. Stop and report. Do not retry.");
+        if ((queue || m.merged != null || m.merged_at != null || m.state === "closed" || m.state === "merged") &&
+            !consistentMerge(m))
+          throw new ProxyError("http", "Missing or conflicting merge evidence. Stop and report. Do not retry.");
+        const out: Record<string, unknown> = { ...pr(m), body: m.body, additions: m.additions, deletions: m.deletions,
+          changed_files: m.changed_files, head_sha: m.head?.sha, queue_binding };
         // Preserve the actual source repository for fork checks, even when
         // the branch name and SHA happen to match a local branch.
+        out.pull_request_id = m.node_id;
         out.head_repository_id = m.head?.repo?.id;
         out.base_repository_id = m.base?.repo?.id;
         out.base_sha = m.base?.sha;
-        out.merged = !!m.merged_at || !!m.merged;
-        if (m.merged_at) out.merged_at = m.merged_at;
+        if (queue) out.mergeable = m.mergeable ?? null;
+        out.merged = m.merged === true;
+        if (out.merged) {
+          out.merged_at = m.merged_at;
+          out.merge_commit_sha = m.merge_commit_sha;
+        }
         out.auto_merge = { enabled: !!m.auto_merge, method: m.auto_merge?.merge_method ?? null, ...(m.auto_merge?.enabled_by?.login ? { enabled_by: m.auto_merge.enabled_by.login } : {}) };
         if (!out.merged && m.state === "open") {
           const [owner, name] = target.split("/") as [string, string];
           out.merge_queue = {state: "UNKNOWN"};
           try {
-            const g = await proxy.graphql(c.ctx, {query: PR_STATE_QUERY, variables: {owner, name, number},
-              actions: ["read"], repo: target, fresh: true});
-            const status = mergeStatus((g.data as any)?.data?.repository?.pullRequest);
-            if (status.merge_queue) out.merge_queue = status.merge_queue;
-            else if (main.served !== "stale" && m.number === number && m.auto_merge === null &&
-                m.head?.repo?.id === m.base?.repo?.id && confirmsUnqueued(g, {
-                  repo: target, repositoryId: m.base?.repo?.id, pr: number,
-                  topic: m.head?.ref, head: m.head?.sha, base: m.base?.ref, baseSha: m.base?.sha,
-                })) out.merge_queue = {state: "NOT_QUEUED", served: g.served};
-            if (status.auto_merge.enabled) out.auto_merge = status.auto_merge;
-          } catch {
-            /* Keep UNKNOWN. A REST response alone cannot establish queue absence. */
+            const g = await proxy.graphql(c.ctx, { query: GET_PR_QUEUE_QUERY, variables: { owner, name, number, base: m.base?.ref },
+              actions: ["read"], repo: target, fresh: true, queue });
+            queue?.verified(g);
+            const membership = verifiedQueue(main, g, target, number);
+            if (queue && membership.state === "UNKNOWN")
+              throw new ProxyError("http", "Missing or conflicting queue evidence. Stop and report. Do not retry.");
+            out.merge_queue = membership;
+            if (g.data && Object.hasOwn(g.data, "errors")) throw new ProxyError("http", "Partial queue response.");
+          } catch (error) {
+            // Preserve the basic PR view on failure, without starting more reads after a refusal.
+            if (queue || (error instanceof ProxyError && error.kind === "denied")) throw error;
+            const reason = error instanceof ProxyError && error.status ? "HTTP " + error.status : "Incomplete response";
+            return clip({ ...out, merge_queue_error: reason + ". Stop and report. Do not retry." });
           }
         }
         if (include?.includes("files")) out.files = ((await get(c, `${base}/files`, { per_page: 100 })).data as any[]).map((f) => ({ filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions, patch: f.patch?.slice(0, 4000) }));
-        if (include?.includes("reviews")) out.reviews = ((await get(c, `${base}/reviews`, { per_page: 100 })).data as any[]).map((v) => ({ user: v.user?.login, state: v.state, body: v.body, submitted_at: v.submitted_at }));
+        if (withReviews) {
+          const reviews = await proxy.rest(c.ctx, { method: "GET", path: `${base}/reviews`, actions: ["read"], fresh: true, queue,
+            query: { per_page, page: pg } });
+          queue?.verified(reviews);
+          if (reviews.source !== main.source || reviews.evidenceIdentity !== main.evidenceIdentity)
+            throw new ProxyError("http", "Review source changed. Stop and report. Do not retry.");
+          const batch = reviewPage(reviews, pg, per_page, target, number, m.base.repo.id);
+          if (queue && !batch.reviews_pagination.page_complete)
+            throw new ProxyError("http", "Incomplete review page. Stop and report. Do not retry.");
+          Object.assign(out, batch);
+        }
         if (include?.includes("comments")) {
           const issueComments = (await get(c, `/repos/${target}/issues/${number}/comments`, { per_page: 100 })).data as any[];
           const reviewComments = (await get(c, `${base}/comments`, { per_page: 100 })).data as any[];
@@ -152,6 +275,8 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
           const nodes = ((g.data as any)?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []) as any[];
           out.review_threads = nodes.map((t) => ({ id: t.id, resolved: t.isResolved, outdated: t.isOutdated, path: t.path, line: t.line, comments: t.comments?.nodes?.map((m: any) => ({ id: m.databaseId, user: m.author?.login, body: m.body })) }));
         }
+        if ((queue || withReviews) && JSON.stringify(out, null, 1).length > MAX_CHARS)
+          throw new ProxyError("invalid", "Incomplete PR output. Use fewer includes or a smaller per_page. Do not credit a truncated page.");
         let text = clip(out) + served(main);
         if (include?.includes("diff")) text += `\n\n--- diff ---\n${clipText(String((await get(c, base, undefined, "application/vnd.github.diff")).data ?? ""))}`;
         return text;
@@ -216,9 +341,25 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
 
     tool(
       "github_checks",
-      "CI status of a commit, branch or pull request: check runs and the combined commit status.",
-      z.object({ repo: repoField, ref: z.string().optional().describe("Commit SHA or branch."), pr: z.number().int().optional().describe("Pull request number (its head commit is used).") }),
-      async ({ repo, ref, pr: prNumber }, _ctx, c) => {
+      "CI status of a commit, branch or pull request. For reviewed merge queues pass explicit repo, full approved ref SHA and " +
+      "queue_binding from github_get_pr reviewed_queue=true. Require complete=true and matching pins. Inspect each row. Empty statuses can report pending. More than 100 rows per inventory stops the read.",
+      z.object({
+        repo: repoField, ref: z.string().optional().describe("Commit SHA or branch."),
+        pr: z.number().int().optional().describe("Pull request number (its head commit is used)."),
+        queue_binding: z.string().optional().describe("For queue admission only. Copy the exact binding from the reviewed PR read."),
+      }),
+      async ({ repo, ref, pr: prNumber, queue_binding }, ctx, c) => {
+        if (queue_binding !== undefined) {
+          if (!repo?.trim() || !ref || !/^(?!0{40}$)[a-f0-9]{40}$/.test(ref) || prNumber !== undefined || !queue_binding.trim())
+            throw new ProxyError("invalid", "Queue CI requires repo, full approved lowercase ref SHA and queue_binding without pr. Stop.");
+          const target = (await c.repo(repo)).toLowerCase();
+          const read = queueRead(proxy, c, ctx, queue_binding);
+          const report = await reviewedChecks(target, ref, read);
+          const result = JSON.stringify({ ...report, repo: target, ref, queue_binding });
+          if (result.length > MAX_CHARS)
+            throw new ProxyError("invalid", "Queue CI evidence exceeds the tool output limit. Stop without granting credit.");
+          return result;
+        }
         const target = await c.repo(repo);
         let sha = ref;
         if (!sha && prNumber) sha = ((await get(c, `/repos/${target}/pulls/${prNumber}`)).data as any).head.sha as string;

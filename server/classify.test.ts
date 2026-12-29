@@ -89,6 +89,8 @@ describe("graphql", () => {
     expect(m("markPullRequestReadyForReview")).toEqual(["generic_api_write", "update_pr"]);
     expect(m("convertPullRequestToDraft")).toEqual(["generic_api_write", "update_pr"]);
     expect(m("disablePullRequestAutoMerge")).toEqual(["generic_api_write", "merge"]);
+    expect(m("enqueuePullRequest")).toEqual(["generic_api_write", "merge"]);
+    expect(m("dequeuePullRequest")).toEqual(["generic_api_write", "merge"]);
     expect(m("resolveReviewThread")).toEqual(["generic_api_write", "review"]);
     expect(m("createRef")).toEqual(["generic_api_write", "create_branch"]);
     expect(m("addProjectV2ItemById")).toEqual(["generic_api_write", "manage_project"]);

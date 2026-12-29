@@ -4,11 +4,12 @@ import type { ActivityStatus, Overview } from "../shared/state";
 import type { ActivityLog } from "./activity";
 import { appName, appOwners, resolveApp, type AppEntry } from "../shared/config";
 import { appKey, type AppDirectory } from "./apps";
-import { AppExchangeError, AuthError, chooseSources, type FetchFn, type TokenSource } from "./auth";
+import { AppExchangeError, AuthError, chooseSources, type FetchFn, type Installation, type TokenSource } from "./auth";
 import { cacheKey, isFresh, type CacheEntry, type ResponseCache } from "./cache";
 import { classifyGraphql, classifyRest, type Classified } from "./classify";
 import { canonicalRestPath, parseOwner, parseRepo, PathError } from "./path";
 import { evaluate, ownerAllowed, ownerDenial, type Decision } from "./policy";
+import { parseUniqueJson, parseUniqueObject } from "./read-owner";
 import { detectLimit, limitMessage, parseRateLimit, resourceOf, SearchQueue, type RateLimitTracker } from "./ratelimit";
 
 interface OwnerRead {
@@ -89,12 +90,16 @@ export interface PublicationFence {
 interface Prepared {
   ownerRead?: OwnerRead;
   publication?: PublicationFence;
+  /** One active App installation, no cache, redirects, retries or fallback on a reviewed queue call. */
+  queue?: { check(identity: string, recheck: () => void): void; dispatch?(): void };
   method: string;
   url: string;
   body?: string;
   classified: Classified;
   resource: string;
   cacheable: boolean;
+  /** Require one upstream JSON response without redirects, fallback or retries. */
+  fresh?: boolean;
   evidence?: boolean;
   beforeEvidenceRead?: CallContext["beforeEvidenceRead"];
   retainEvidenceCheck?: CallContext["retainEvidenceCheck"];
@@ -112,6 +117,7 @@ interface Prepared {
 interface Credential {
   key: string;
   evidenceIdentity?: string;
+  installation?: Installation;
   source: SourceId;
   label: string;
   /** The App label, for the activity log. */
@@ -143,7 +149,7 @@ export class GithubProxy {
 
   // ---- public entry points -------------------------------------------------------------------
 
-  async rest(ctx: ProxyContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string; publication?: PublicationFence }): Promise<ProxyResponse> {
+  async rest(ctx: ProxyContext, input: { method: string; path: string; query?: Record<string, string | number | undefined>; rawQuery?: string; body?: unknown; actions?: Action[]; accept?: string; fresh?: boolean; publication?: PublicationFence; queue?: Prepared["queue"] }): Promise<ProxyResponse> {
     input.publication?.check();
     const method = input.method.toUpperCase();
     let path: string;
@@ -165,14 +171,17 @@ export class GithubProxy {
     // A curated tool states what it does; only github_api is classified from the path.
     if (input.actions) classified.actions = input.actions;
     const body = input.body === undefined ? undefined : JSON.stringify(input.body);
-    if (ctx.kind === "client" && (!ctx.ownerRead || input.publication || input.actions || input.accept || input.rawQuery ||
+    if (ctx.kind === "client" && (!ctx.ownerRead || input.publication || input.fresh || input.actions || input.accept || input.rawQuery ||
         ctx.tool !== "github_api" || method !== "GET" || body !== undefined || url !== ctx.ownerRead.url ||
         !classified.repo || classified.actions.length !== 1 || classified.actions[0] !== "generic_api_read"))
       throw new ProxyError("denied", "Authenticated read mismatch");
+    if (input.queue && (ctx.kind === "client" || method !== "GET" || body !== undefined || !classified.repo || input.publication))
+      throw new ProxyError("denied", "Reviewed queue policy requires a repository GET. Do not retry.");
+    const fresh = !!input.queue || input.fresh;
     const evidence = ctx.kind !== "client" && ctx.tool === "github_pr_evidence";
     return this.run(ctx, {
       method, url, ...(body !== undefined ? { body } : {}), classified, resource: resourceOf(path),
-      cacheable: method === "GET" && !input.publication && !evidence && !ctx.ownerRead,
+      queue: input.queue, fresh, cacheable: method === "GET" && !fresh && !input.publication && !evidence && !ctx.ownerRead,
       publication: input.publication, ownerRead: ctx.ownerRead, evidence,
       beforeEvidenceRead: evidence ? ctx.beforeEvidenceRead : undefined,
       retainEvidenceCheck: evidence ? ctx.retainEvidenceCheck : undefined,
@@ -185,7 +194,7 @@ export class GithubProxy {
    * `actions` (and `owner` when there is no repo) are for curated tools, whose document is fixed in code: they state what
    * the call does, and the document is not parsed for scoping. Only `github_api` is classified from the document.
    */
-  async graphql(ctx: ProxyContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string; fresh?: boolean; publication?: PublicationFence }): Promise<ProxyResponse> {
+  async graphql(ctx: ProxyContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string; fresh?: boolean; publication?: PublicationFence; queue?: Prepared["queue"] }): Promise<ProxyResponse> {
     input.publication?.check();
     if (ctx.kind === "client") throw new ProxyError("denied", "GraphQL unavailable to this client");
     let classified: ReturnType<typeof classifyGraphql>;
@@ -207,7 +216,9 @@ export class GithubProxy {
     }
     const body = JSON.stringify({ query: input.query, ...(input.variables ? { variables: input.variables } : {}) });
     return this.run(ctx, { method: "POST", url: `${this.base}/graphql`, body, classified, resource: "graphql",
-      publication: input.publication, cacheable: !input.fresh && !input.publication && classified.info.operation === "query", owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
+      publication: input.publication, queue: input.queue, fresh: !!input.queue || input.fresh,
+      cacheable: !input.fresh && !input.publication && !input.queue && classified.info.operation === "query",
+      owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
   }
 
   /** Never accept a caller-selected App for a reviewed export. */
@@ -370,9 +381,12 @@ export class GithubProxy {
       });
       return response;
     } catch (error) {
-      const e = error instanceof ProxyError ? error : p.publication
+      let e = error instanceof ProxyError ? error : p.publication
         ? new ProxyError("invalid", "Local publication check failed")
         : new ProxyError("http", (error as Error).message);
+      // Generic errors can suggest retrying or switching merge methods. Neither is safe here.
+      if (p.queue && e.kind !== "denied" && e.kind !== "invalid")
+        e = new ProxyError(e.kind, `Reviewed queue request failed${e.status ? " (HTTP " + e.status + ")" : ""}. Stop and report. Do not retry.`, e.status);
       this.record(ctx, p.classified, e.kind === "denied" ? "denied" : e.kind === "rate_limited" ? "rate_limited" : "error", { httpStatus: e.status, detail: p.ownerRead ? "owner read " + e.kind : p.publication ? "publication " + e.kind : [e.message, ...diagnostics].join(" · "), started });
       throw e;
     }
@@ -400,11 +414,30 @@ export class GithubProxy {
   private appCredential(p: Prepared): Credential {
     const { app, problem } = p.via ? { app: this.deps.apps.list().find((a) => a.id === p.via!.app) ?? null, problem: "That GitHub App no longer exists." } : this.appFor(p.owners);
     if (!app) return { key: "app:", source: "app", label: "GitHub App", app: null, token: null, problem: problem ?? "No GitHub App is configured. Ask the user to add one in GitHub Proxy → Auth." };
+    return this.boundApp(app);
+  }
+
+  private boundApp(app: AppEntry): Credential {
     return { key: appKey(app.id), evidenceIdentity: JSON.stringify([app.id, app.appId, app.installationId]), source: "app", label: `GitHub App "${appName(app)}"`, app: appName(app), token: this.deps.apps.source(app.id) };
   }
 
   /** The credentials to try, in order: the active source, then the other one when fallback is on. */
   private credentials(p: Prepared, config: Config): Credential[] {
+    if (p.queue) {
+      const [owner] = p.owners;
+      const apps = this.deps.apps.list();
+      const matches = apps.filter(a => appOwners(a).includes(owner));
+      const app = matches[0];
+      if (config.activeSource !== "app" || p.owners.length !== 1 || matches.length !== 1 ||
+          !app.id?.trim() || apps.filter(a => a.id === app.id).length !== 1 ||
+          ![app.appId, app.installationId].every(v => typeof v === "string" && /^[1-9]\d{0,19}$/.test(v)))
+        throw new ProxyError("denied", "Reviewed queue policy requires one active GitHub App explicitly mapped to the owner with a valid installation. Do not retry.");
+      const credential = this.boundApp(app);
+      const { appId, installationId } = app;
+      if (credential.token?.id !== "app")
+        throw new ProxyError("denied", "Reviewed queue policy requires a matching App token source. Do not retry.");
+      return [{ ...credential, installation: { appId, installationId } }];
+    }
     if (p.evidence) {
       if (p.method !== "GET" || config.activeSource !== "app") {
         throw new ProxyError("denied", "Evidence requires a read through the selected GitHub App. Stop and report. Do not retry.");
@@ -418,6 +451,7 @@ export class GithubProxy {
       return [app];
     }
     if (p.via) return [this.appCredential(p)];
+    if (p.fresh) return [config.activeSource === "gh" ? this.ghCredential() : this.appCredential(p)];
     const gh = this.ghCredential();
     const app = this.appCredential(p);
     const [first, second] = config.activeSource === "gh" ? [gh, app] : [app, gh];
@@ -497,17 +531,26 @@ export class GithubProxy {
   // Host authority and the proxy's own owner, read and installation policy can change independently.
   // No await is allowed between this check and dispatch. A changed policy never selects a fallback.
   private confirmEvidence(p: Prepared, cred: Credential): void {
+    if (p.queue) {
+      if (!cred.evidenceIdentity || !cred.installation || !cred.token) throw new ProxyError("denied", "Missing queue installation. Do not retry.");
+      const { evidenceIdentity, key, token } = cred;
+      const recheck = () => this.checkEvidencePolicy(p, evidenceIdentity, key, token);
+      recheck();
+      p.queue.check(evidenceIdentity, recheck);
+      return;
+    }
     if (!p.evidence) return;
     if (!p.beforeEvidenceRead || !cred.evidenceIdentity) throw new ProxyError("denied", "Missing evidence authority.");
     p.beforeEvidenceRead(cred.evidenceIdentity);
     this.checkEvidencePolicy(p, cred.evidenceIdentity, cred.key);
   }
 
-  private checkEvidencePolicy(p: Prepared, identity: string, key: string): void {
+  private checkEvidencePolicy(p: Prepared, identity: string, key: string, queueToken?: TokenSource): void {
     const verdict = this.judge(p.classified);
     if (!verdict.allowed) throw new ProxyError("denied", verdict.message, null, null, { rule: verdict.rule, action: verdict.action });
     const [current] = this.credentials(p, this.deps.config());
     if (current.source !== "app" || current.key !== key || current.evidenceIdentity !== identity ||
+        (queueToken && current.token !== queueToken) ||
         current.problem || current.token?.configured() !== true) {
       throw new ProxyError("denied", "Evidence authorization changed. Stop and report. Do not retry.");
     }
@@ -544,7 +587,8 @@ export class GithubProxy {
         token = await tokenSource.token(true);
       } else {
         this.confirmEvidence(p, cred);
-        token = await tokenSource.token();
+        token = p.fresh ? await tokenSource.token(true, cred.installation) : await tokenSource.token();
+        if (p.queue && !token?.trim()) throw new ProxyError("auth", "Missing App token.");
         this.confirmEvidence(p, cred);
       }
       await pace();
@@ -563,6 +607,7 @@ export class GithubProxy {
         headers["Cache-Control"] = "no-store, no-cache";
       }
       if (p.body !== undefined) headers["Content-Type"] = "application/json";
+      if (p.fresh) headers["Cache-Control"] = "no-store, no-cache";
       if (entry?.etag) headers["If-None-Match"] = entry.etag;
       this.searches.markStart(cred.key, p.resource);
       let res: Awaited<ReturnType<FetchFn>>;
@@ -578,7 +623,8 @@ export class GithubProxy {
       this.confirmEvidence(p, cred);
       try {
         const send = p.publication ? p.publication.send(this.deps.fetch) : this.deps.fetch;
-        res = await send(p.url, { method: p.method, headers, ...(p.publication || p.evidence || p.ownerRead ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
+        p.queue?.dispatch?.();
+        res = await send(p.url, { method: p.method, headers, ...(p.publication || p.evidence || p.ownerRead || p.fresh ? {redirect: "error" as const} : {}), ...(p.body !== undefined ? { body: p.body } : {}) });
       } catch (error) { throw transport(error); }
       this.confirmEvidence(p, cred);
       const now = this.clock();
@@ -600,7 +646,7 @@ export class GithubProxy {
       const reading = parseRateLimit(res.headers, now);
       this.deps.tracker.record(cred.key, reading && { ...reading, resource: res.headers.get("x-ratelimit-resource") ?? p.resource });
 
-      if (!p.publication && !p.evidence && !p.ownerRead && res.status === 401 && attempt === 0) {
+      if (!p.publication && !p.evidence && !p.ownerRead && !p.fresh && res.status === 401 && attempt === 0) {
         tokenSource.invalidate();
         continue;
       }
@@ -630,14 +676,25 @@ export class GithubProxy {
         throw new ProxyError("http", "Publication request rejected", res.status);
       if (res.status >= 400) throw new ProxyError("http", httpMessage(res.status, text), res.status, text);
 
-      const contentType = res.headers.get("content-type") ?? "application/json";
+      const contentType = res.headers.get("content-type") ?? (p.fresh ? "" : "application/json");
       if (p.cacheable) {
         this.deps.cache.set({ key, etag: res.headers.get("etag"), status: res.status, body: text, contentType, link: res.headers.get("link"), fetchedAt: now });
       } else if (p.method !== "GET") {
         // A write changes what the reads of that repo (or account) will say, whoever asked.
         for (const fragment of p.invalidates ?? (p.classified.repo ? [`/repos/${p.classified.repo}`] : [])) this.deps.cache.invalidate(fragment);
       }
-      return { kind: "ok", response: { status: res.status, data: parseBody(text, contentType), served: "upstream", link: res.headers.get("link"), etag: res.headers.get("etag"), contentType, source: cred.source, app: cred.app, ...(p.evidence ? { evidenceIdentity: cred.evidenceIdentity } : {}) } };
+      if (p.fresh && (res.status !== 200 || res.headers.get("content-range") !== null || res.headers.get("location") !== null ||
+          res.headers.get("warning") !== null || (res.headers.get("age") ?? "0") !== "0" ||
+          !/^application\/(?:vnd\.github\+)?json(?:;|$)/i.test(contentType))) {
+        throw new ProxyError("http", "Incomplete upstream response. Stop and report. Do not retry.", res.status);
+      }
+      let data: unknown;
+      try {
+        data = p.queue && p.method !== "GET" ? parseUniqueObject(text) : p.fresh ? parseUniqueJson(text) : parseBody(text, contentType);
+      } catch {
+        throw new ProxyError("http", "Malformed or ambiguous response. Stop and report. Do not retry.");
+      }
+      return { kind: "ok", response: { status: res.status, data, served: "upstream", link: res.headers.get("link"), etag: res.headers.get("etag"), contentType, source: cred.source, app: cred.app, ...(p.evidence || p.fresh ? { evidenceIdentity: cred.evidenceIdentity } : {}) } };
     }
     throw new ProxyError("auth", `GitHub rejected the credentials of the ${cred.label} (HTTP 401). Ask the user to check GitHub Proxy → Auth.`, 401);
   }

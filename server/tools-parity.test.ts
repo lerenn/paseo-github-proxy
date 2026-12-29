@@ -7,7 +7,7 @@ import { GithubProxy } from "./proxy";
 import { RateLimitTracker } from "./ratelimit";
 import { buildTools } from "./tools";
 
-type Reply = { status?: number; body?: unknown; text?: string };
+type Reply = { status?: number; body?: unknown; text?: string; raw?: string; headers?: Record<string, string> };
 
 function make(config: Partial<Config>, replies: Reply[] = []) {
   const cfg: Config = { ...defaultConfig(), policy: presetPolicy("read_only"), allowedOwners: ["acme"], ...config };
@@ -17,7 +17,7 @@ function make(config: Partial<Config>, replies: Reply[] = []) {
     calls.push({ url, method: init.method, ...(init.body ? { body: init.body } : {}), ...(init.headers.Accept !== "application/vnd.github+json" ? { accept: init.headers.Accept } : {}) });
     const r = queue.shift() ?? {};
     const type = r.text !== undefined ? "text/plain" : "application/json";
-    return { status: r.status ?? 200, headers: { get: (n: string) => (n.toLowerCase() === "content-type" ? type : null) }, text: async () => (r.text !== undefined ? r.text : JSON.stringify(r.body ?? {})) };
+    return { status: r.status ?? 200, headers: { get: (n: string) => r.headers?.[n] ?? (n.toLowerCase() === "content-type" ? type : null) }, text: async () => (r.raw ?? r.text ?? JSON.stringify(r.body ?? {})) };
   });
   const proxy = new GithubProxy({
     config: () => cfg,
@@ -30,7 +30,7 @@ function make(config: Partial<Config>, replies: Reply[] = []) {
     const tool = tools.find((t) => t.name === name)!;
     return tool.execute(tool.input.parse(input), { agent: { id: "a1", title: "A", cwd: "/w", workspaceId: null, parentAgentId: null, provider: "x", background: false, metadata: {} }, paseo: {} as never, signal: new AbortController().signal });
   };
-  return { run, calls, proxy };
+  return { run, calls, proxy, fetchFn };
 }
 
 const full = { policy: presetPolicy("full") };
@@ -102,12 +102,13 @@ describe("commits and contents", () => {
     expect(JSON.parse(saved.text!)).toMatchObject({sha: "head", tree_sha: "tree", parents: ["parent"]});
   });
 
-  it("the diff and the JSON of one URL are cached apart", async () => {
-    const t = make({}, [{ body: { number: 1, title: "T" } }, { text: "diff --git" }]);
-    await t.run("github_get_pr", { number: 1 });
+  it("keeps the diff cache separate from fresh PR JSON at the same URL", async () => {
+    const t = make({}, [{ body: { number: 1, title: "T" } }, { text: "diff --git" }, { body: { number: 1, title: "new" } }]);
+    await t.run("github_get_pr", { number: 1, include: ["diff"] });
     const r = await t.run("github_get_pr", { number: 1, include: ["diff"] });
     expect(r.text).toContain("diff --git");
-    expect(t.calls).toHaveLength(2);
+    expect(r.text).toContain('"title": "new"');
+    expect(t.calls).toHaveLength(3);
     expect(t.calls[1]!.accept).toBe("application/vnd.github.diff");
   });
 
@@ -209,30 +210,148 @@ describe("issues and pull requests", () => {
     expect(r).toMatchObject({ queued: false, auto_merge: { enabled: false } });
   });
 
-  it("only reports an explicit unqueued result for fresh matching PR state", async () => {
-    const head="a".repeat(40), base="b".repeat(40), repo={id:42};
-    const rest={number:7,state:"open",auto_merge:null,head:{repo,ref:"feat/x",sha:head},base:{repo,ref:"main",sha:base}};
-    const pull={number:7,state:"OPEN",merged:false,isDraft:false,autoMergeRequest:null,headRepository:{databaseId:42},
-      headRefName:"feat/x",headRefOid:head,baseRefName:"main",baseRefOid:base,isInMergeQueue:false,mergeQueueEntry:null};
-    const body={data:{repository:{databaseId:42,nameWithOwner:"acme/web",pullRequest:pull}}};
-    const t=make({cacheTtlSeconds:60},[{body:rest},{body},{body:{...body,errors:[{}]}},{status:403}]);
-    const read=async()=>JSON.parse((await t.run("github_get_pr",{number:7})).text!).merge_queue;
-    expect(await read()).toEqual({state:"NOT_QUEUED",served:"upstream"});
-    expect(await read()).toEqual({state:"UNKNOWN"});
-    expect(await read()).toEqual({state:"UNKNOWN"});
-    expect(t.calls.filter(c=>c.url.endsWith("/graphql"))).toHaveLength(3);
+  const sha = "a".repeat(40), base = "b".repeat(40), repo = { id: 42, full_name: "Acme/Web" };
+  const rest = { number: 7, node_id: "PR", state: "open", draft: false, merged: false, merged_at: null, auto_merge: null,
+    head: { repo, ref: "feat/x", sha }, base: { repo, ref: "main", sha: base } };
+  const entry = { id: "ENTRY", pullRequest: { id: "PR" }, state: "QUEUED", position: 1, estimatedTimeToMerge: null };
+  function graph(patch = {}) {
+    return { data: { repository: { databaseId: 42, nameWithOwner: "acme/web", mergeQueue: { id: "MQ" }, pullRequest: {
+      id: "PR", number: 7, state: "OPEN", merged: false, mergedAt: null, isDraft: false, autoMergeRequest: null,
+      headRepository: { databaseId: 42 }, headRefName: "feat/x", headRefOid: sha, baseRefName: "main", baseRefOid: base,
+      isInMergeQueue: true, mergeQueueEntry: entry, commits: { nodes: [{ commit: { statusCheckRollup: null } }] }, ...patch,
+    } } } };
+  }
+
+  it("reads fresh sibling pins and distinguishes a replacement at the same position from the enqueue receipt", async () => {
+    const t = make({ cacheTtlSeconds: 60 }, [
+      { body: rest }, { body: graph() },
+      { body: rest }, { body: graph({ mergeQueueEntry: { ...entry, id: "REPLACEMENT" } }) },
+      { body: rest }, { body: graph({ isInMergeQueue: false, mergeQueueEntry: null }) },
+    ]);
+    const read = async () => JSON.parse((await t.run("github_get_pr", { number: 7 })).text!);
+    expect(await read()).toMatchObject({ number: 7, pull_request_id: "PR", head_repository_id: 42, base_repository_id: 42,
+      head_sha: sha, head: "feat/x", base: "main", base_sha: base, auto_merge: { enabled: false },
+      merge_queue: { state: "QUEUED", position: 1, served: "upstream", queue_id: "MQ", queue_entry_id: "ENTRY" } });
+    expect((await read()).merge_queue).toMatchObject({ position: 1, queue_entry_id: "REPLACEMENT" });
+    expect((await read()).merge_queue).toEqual({ state: "NOT_QUEUED", served: "upstream" });
+    expect(t.calls).toHaveLength(6);
+    expect(gqlBody(t.calls[1]).query).toContain("mergeQueueEntry { id pullRequest { id }");
+    expect(gqlBody(t.calls[1]).variables).toEqual({ owner: "acme", name: "web", number: 7, base: "main" });
+    for (const [, init] of vi.mocked(t.fetchFn).mock.calls) {
+      expect(init.redirect).toBe("error");
+      expect(init.headers["Cache-Control"]).toContain("no-store");
+    }
+  });
+
+  it("withholds membership and entry identity on incomplete, conflicting or denied reads", async () => {
+    const wrongRepo = graph();
+    wrongRepo.data.repository.nameWithOwner = "other/web";
+    const bad: Reply[] = [
+      { body: wrongRepo }, { body: { ...graph(), errors: [{ message: "partial" }] } },
+      { body: { ...graph({ isInMergeQueue: false, mergeQueueEntry: null }), errors: [] } },
+      { status: 401 }, { status: 403 }, { body: graph(), status: 206 },
+      { body: graph(), headers: { age: "1" } }, { body: graph(), headers: { link: "next" } },
+      { body: graph(), headers: { "content-range": "items 0-1/*" } },
+      { raw: JSON.stringify(graph()).replace('"id":"ENTRY"', '"id":"old","id":"ENTRY"') },
+      ...[{ id: "other" }, { number: 8 }, { headRepository: { databaseId: 8 } }, { mergedAt: "today" },
+        { headRefName: "other" }, { headRefOid: base }, { baseRefName: "other" }, { baseRefOid: sha },
+        { autoMergeRequest: {} }, { isDraft: true }, { commits: undefined }, { isInMergeQueue: false }, { isInMergeQueue: undefined },
+        { mergeQueueEntry: null }, ...[{ id: "" }, { id: undefined }, { id: "MQ" }, { id: "PR" },
+          { pullRequest: { id: "other" } }, { state: "UNKNOWN" }, { position: undefined }]
+          .map(patch => ({ mergeQueueEntry: { ...entry, ...patch } }))].map(patch => ({ body: graph(patch) })),
+    ];
+    for (const reply of bad) {
+      const t = make({}, [{ body: rest }, reply]);
+      const r = JSON.parse((await t.run("github_get_pr", { number: 7 })).text!);
+      expect(r.merge_queue).toEqual({ state: "UNKNOWN" });
+      expect(t.calls).toHaveLength(2);
+    }
+    for (const patch of [{ node_id: undefined }, { number: 9 }, { draft: true }, { auto_merge: {} },
+      { head: { ...rest.head, repo: { ...repo, id: 9 } } }, { base: { ...rest.base, sha } }]) {
+      const t = make({}, [{ body: { ...rest, ...patch } }, { body: graph() }]);
+      expect(JSON.parse((await t.run("github_get_pr", { number: 7 })).text!).merge_queue).toEqual({ state: "UNKNOWN" });
+    }
   });
 
   it("github_get_pr reports merged, auto_merge and merge_queue", async () => {
-    const queued = node({ mergeQueueEntry: { state: "UNMERGEABLE", position: 1, estimatedTimeToMerge: null }, commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ name: "test", conclusion: "FAILURE" }, { name: "lint", conclusion: "SUCCESS" }] } } } }] } });
-    const t = make({}, [{ body: { number: 3, state: "open", merged_at: null, auto_merge: { merge_method: "squash", enabled_by: { login: "me" } } } }, queued]);
-    const r = JSON.parse(((await t.run("github_get_pr", { number: 3 }))).text!);
-    expect(r).toMatchObject({ merged: false, auto_merge: { enabled: true, method: "squash", enabled_by: "me" }, merge_queue: { state: "UNMERGEABLE", position: 1, failing_check: ["test"] } });
-    const done = make({}, [{ body: { number: 3, state: "closed", merged_at: "2026-01-01T00:00:00Z" } }]);
+    const queued = graph({ mergeQueueEntry: { ...entry, state: "UNMERGEABLE" }, commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [{ name: "test", conclusion: "FAILURE" }, { name: "lint", conclusion: "SUCCESS" }] } } } }] } });
+    const t = make({}, [{ body: rest }, { body: queued },
+      { body: { ...rest, auto_merge: { merge_method: "squash", enabled_by: { login: "me" } } } }, { body: graph() }]);
+    const r = JSON.parse((await t.run("github_get_pr", { number: 7 })).text!);
+    expect(r).toMatchObject({ merged: false, merge_queue: { state: "UNMERGEABLE", position: 1, failing_check: ["test"] } });
+    expect(JSON.parse((await t.run("github_get_pr", { number: 7 })).text!)).toMatchObject({
+      auto_merge: { enabled: true, method: "squash", enabled_by: "me" }, merge_queue: { state: "UNKNOWN" } });
+    const merged = { number: 3, state: "closed", merged: true, merged_at: "2026-01-01T00:00:00Z", merge_commit_sha: sha };
+    const done = make({}, [{ body: merged }]);
     const d = JSON.parse(((await done.run("github_get_pr", { number: 3 }))).text!);
-    expect(d).toMatchObject({ merged: true, merged_at: "2026-01-01T00:00:00Z", auto_merge: { enabled: false } });
+    expect(d).toMatchObject({ ...merged, state: "merged", auto_merge: { enabled: false } });
     expect(d.merge_queue).toBeUndefined();
     expect(done.calls).toHaveLength(1);
+    const conflict = make({}, [{ body: { ...merged, merged: false } }]);
+    expect((await conflict.run("github_get_pr", { number: 3 })).isError).toBe(true);
+  });
+
+  const review = (id: number, commit_id = sha) => ({ id, commit_id, user: { login: "reviewer" },
+    state: "APPROVED", submitted_at: "2026-12-29T01:00:00Z", body: "ok" });
+  const readReviews = { number: 7, include: ["reviews"] };
+  const reviewLink = (page: number, rel: string) => '<' + R + '/pulls/7/reviews?per_page=2&page=' + page + '>; rel="' + rel + '"';
+
+  it("stops a denied queue read before includes and refuses a partial REST pin", async () => {
+    const t = make({}, [{ body: rest }, { status: 403 }]);
+    const r = JSON.parse((await t.run("github_get_pr", readReviews)).text!);
+    expect(r.merge_queue).toEqual({ state: "UNKNOWN" });
+    expect(r.merge_queue_error).toMatch(/HTTP 403.*Do not retry/);
+    expect(r.reviews).toBeUndefined();
+    expect(t.calls).toHaveLength(2);
+    const stale = make({}, [{ body: rest, headers: { age: "1" } }]);
+    expect((await stale.run("github_get_pr", readReviews)).isError).toBe(true);
+    expect(stale.calls).toHaveLength(1);
+  });
+
+  it("keeps review commit IDs distinct from the current head and pages without following links", async () => {
+    const t = make({}, [
+      { body: rest }, { body: graph() }, { body: [review(1, base), review(2)],
+        headers: { link: reviewLink(2, "next") + ", " + reviewLink(2, "last") } },
+      { body: rest }, { body: graph() }, { body: [review(3)], headers: { link: reviewLink(1, "prev") } },
+    ]);
+    const read = async (page: number) => JSON.parse((await t.run("github_get_pr", { ...readReviews, page, per_page: 2 })).text!);
+    const first = await read(1);
+    expect(first.reviews).toMatchObject([{ id: 1, commit_id: base, user: "reviewer", body: "ok" }, { id: 2, commit_id: sha }]);
+    expect(first.reviews_pagination).toMatchObject({ page: 1, per_page: 2, page_complete: true, next_page: 2, last_page: 2, has_more: true, complete: false });
+    expect(t.calls).toHaveLength(3);
+    expect((await read(2)).reviews_pagination).toMatchObject({ page: 2, page_complete: true, next_page: null, has_more: false, complete: false });
+    expect(t.calls[2].url).toBe(R + "/pulls/7/reviews?per_page=2&page=1");
+    expect(t.calls[5].url).toBe(R + "/pulls/7/reviews?per_page=2&page=2");
+  });
+
+  it("reads uncached review pages, keeping the original array and default size", async () => {
+    const t = make({}, [1, 2].flatMap(id => [{ body: rest }, { body: graph() }, { body: [review(id)] }]));
+    for (const id of [1, 2]) {
+      const r = JSON.parse((await t.run("github_get_pr", readReviews)).text!);
+      expect(r.reviews).toEqual([{ ...review(id), user: "reviewer" }]);
+      expect(r.reviews_pagination).toMatchObject({ page: 1, per_page: 100, page_complete: true, complete: true, next_page: null });
+      expect(r.merge_queue.queue_entry_id).toBe("ENTRY");
+    }
+    expect(t.calls).toHaveLength(6);
+  });
+
+  it("never certifies missing, duplicate, ambiguous, stale or clipped reviews", async () => {
+    for (const rows of [[{ ...review(1), commit_id: undefined }], [review(1, "abc")], [review(1), review(1)],
+      [{ ...review(1), pull_request_url: R + "/pulls/8" }], Array.from({ length: 100 }, (_, i) => review(i + 1))]) {
+      const t = make({}, [{ body: rest }, { body: graph() }, { body: rows }]);
+      const r = JSON.parse((await t.run("github_get_pr", readReviews)).text!);
+      expect(r.reviews_pagination.complete).toBe(false);
+      if (rows.length === 100) expect(r.reviews_pagination.has_more).toBeNull();
+      else expect(r.reviews_pagination.page_complete).toBe(false);
+    }
+    const badPages: Reply[] = [{ status: 403 }, { body: [], headers: { age: "5" } }, { body: [], headers: { link: "invalid" } },
+      { body: [], headers: { link: reviewLink(3, "next") } }, { body: [], headers: { link: reviewLink(2, "next") } },
+      { body: [{ ...review(1), body: "x".repeat(41000) }] }];
+    for (const reply of badPages) {
+      const t = make({}, [{ body: rest }, { body: graph() }, reply]);
+      expect((await t.run("github_get_pr", readReviews)).isError).toBe(true);
+      expect(t.calls).toHaveLength(3);
+    }
   });
 
   it("a direct merge refused by a merge queue tells the agent to use auto_merge", async () => {

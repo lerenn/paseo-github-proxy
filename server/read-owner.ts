@@ -25,7 +25,7 @@ function frozen<T>(value: T): T {
 
 // JSON.parse alone collapses duplicate keys. Check exact decoded keys at each
 // object depth, including escaped spellings, before allowing settlement.
-function requireObject(text: string) {
+export function parseUniqueJson(text: string): unknown {
   const v = JSON.parse(text, (_, value) => {
     need(
       typeof value !== "number" ||
@@ -33,7 +33,6 @@ function requireObject(text: string) {
     );
     return value;
   });
-  need(v && typeof v === "object" && !Array.isArray(v));
   const stack: Set<string>[] = [];
   for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}]/g)) {
     const t = token[0];
@@ -55,6 +54,13 @@ function requireObject(text: string) {
     seen.add(k);
   }
   need(stack.length === 0);
+  return v;
+}
+
+export function parseUniqueObject(text: string) {
+  const v = parseUniqueJson(text);
+  need(v && typeof v === "object" && !Array.isArray(v));
+  return v as Record<string, unknown>;
 }
 
 // Read and measure the original body before any projection, cache or text clipping.
@@ -95,7 +101,7 @@ async function complete(res: Parameters<Port["consume"]>[0], current: () => void
     need(
       hash(text) === sha256 && !text.includes("… truncated (") && !text.includes("(note: served from an older cache"),
     );
-    requireObject(text);
+    parseUniqueObject(text);
     current();
     return { bytes: new Uint8Array(data), sha256 };
   } finally {

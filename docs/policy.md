@@ -39,7 +39,9 @@ A final slash is allowed on `GET /repos/{owner}/{repo}/git/matching-refs/{prefix
 | anything else that writes | `generic_api_write` |
 | GraphQL mutation | `generic_api_write` + the action of each root field (`mergePullRequest` → `merge`, `addComment` → `comment`, `deleteRef` → `delete_branch`, `markPullRequestReadyForReview` → `update_pr`, `resolveReviewThread` → `review`, `createRef` → `create_branch`, `addProjectV2ItemById` → `manage_project`, …) |
 
-Curated tools state their actions directly. Reviewed publication also requires generic_api_read and generic_api_write for its bounded Git object requests. A tool with an `operation` input states one action per operation: `github_actions` needs `read` to list runs and `manage_actions` to re-run one. A curated GraphQL call (ready for review, auto-merge, review threads, projects) states its actions in the same way; its document is fixed in the plugin and is not parsed for scoping.
+Curated tools state their actions directly. Reviewed publication also requires generic_api_read and generic_api_write for its bounded Git object requests. A tool with an `operation` input declares the actions for each operation. For example, `github_actions` needs `read` to list runs and `manage_actions` to re-run one. Curated GraphQL calls (ready for review, auto-merge, review threads, projects) use fixed documents in the plugin and declare their scope directly.
+
+The [reviewed queue operations](../README.md#reviewed-merge-queue) on `github_pr_manage` require both `read` and `merge` throughout. They require the same active GitHub App installation explicitly mapped to the owner. They bypass the cache, CLI and credential fallback. Reading queue entry IDs and review pages with `github_get_pr` still requires only `read`. Generic GraphQL calls to `enqueuePullRequest` and `dequeuePullRequest` require `generic_api_write` and `merge`. Presets and saved grants are unchanged.
 
 ## Actions added for `gh` parity
 

@@ -6,20 +6,85 @@ import type { ProxyResponse } from "./proxy";
 export const PR_STATE_QUERY =
   "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { databaseId nameWithOwner pullRequest(number: $number) { id number headRepository { databaseId } headRefName headRefOid baseRefOid state isDraft merged mergedAt baseRefName isInMergeQueue mergeStateStatus mergeable reviewDecision autoMergeRequest { mergeMethod enabledBy { login } } mergeQueueEntry { state position estimatedTimeToMerge } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } } } } }";
 
+// The named PR read also binds the entry to the PR node and the queue for the REST base.
+export const GET_PR_QUEUE_QUERY = `query PrQueue($owner: String!, $name: String!, $number: Int!, $base: String!) {
+  repository(owner: $owner, name: $name) {
+    databaseId nameWithOwner mergeQueue(branch: $base) { id }
+    pullRequest(number: $number) {
+      id number headRepository { databaseId } headRefName headRefOid baseRefName baseRefOid
+      state isDraft merged mergedAt autoMergeRequest { mergeMethod enabledBy { login } }
+      isInMergeQueue mergeQueueEntry { id pullRequest { id } state position estimatedTimeToMerge }
+      commits(last: 1) { nodes { commit { statusCheckRollup {
+        contexts(first: 50) { nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } } }
+      } } } }
+    }
+  }
+}`;
+
 const oid = z.string().regex(/^[0-9a-f]{40}$/);
+const positive = z.number().int().positive();
+const pullState = z.object({
+  number: positive, state: z.literal("OPEN"), merged: z.literal(false),
+  isDraft: z.literal(false), autoMergeRequest: z.null(),
+  headRepository: z.object({ databaseId: positive }),
+  headRefName: z.string().min(1), headRefOid: oid, baseRefName: z.string().min(1), baseRefOid: oid,
+});
+const repository = z.object({ databaseId: positive, nameWithOwner: z.string() });
 const unqueued = z.strictObject({
-  data: z.object({repository: z.object({
-    databaseId: z.number().int().positive(), nameWithOwner: z.string(),
-    pullRequest: z.object({
-      number: z.number().int().positive(), state: z.literal("OPEN"), merged: z.literal(false),
-      isDraft: z.literal(false), autoMergeRequest: z.null(),
-      headRepository: z.object({databaseId: z.number().int().positive()}),
-      headRefName: z.string().min(1), headRefOid: oid, baseRefName: z.string().min(1), baseRefOid: oid,
-      isInMergeQueue: z.literal(false), mergeQueueEntry: z.null(),
-    }),
-  })}),
+  data: z.object({ repository: repository.extend({
+    pullRequest: pullState.extend({ isInMergeQueue: z.literal(false), mergeQueueEntry: z.null() }),
+  }) }),
   extensions: z.unknown().optional(),
 });
+
+const id = z.string().regex(/^\S+$/).max(1024);
+const node = z.strictObject({ id });
+const ref = z.object({ repo: z.object({ id: positive, full_name: z.string() }), ref: id, sha: oid });
+const restState = z.object({
+  node_id: id, number: positive, state: z.literal("open"), draft: z.literal(false),
+  merged: z.literal(false), merged_at: z.null(), auto_merge: z.null(), head: ref, base: ref,
+});
+const queueState = z.strictObject({
+  data: z.strictObject({ repository: repository.strict().extend({
+    mergeQueue: node.nullable(),
+    pullRequest: pullState.strict().extend({
+      id, mergedAt: z.null(), isInMergeQueue: z.boolean(),
+      commits: z.object({ nodes: z.array(z.object({ commit: z.object({
+        statusCheckRollup: z.object({ contexts: z.object({ nodes: z.array(z.unknown()) }) }).nullable(),
+      }) })).length(1) }),
+      mergeQueueEntry: z.strictObject({
+        id, pullRequest: node,
+        state: z.enum(["QUEUED", "AWAITING_CHECKS", "MERGEABLE", "UNMERGEABLE", "LOCKED"]),
+        position: positive, estimatedTimeToMerge: z.number().int().nonnegative().nullable(),
+      }).nullable(),
+    }),
+  }) }),
+  extensions: z.unknown().optional(),
+});
+
+/** Only matching, independent REST and GraphQL observations can attest membership or absence. */
+export function verifiedQueue(main: ProxyResponse, graph: ProxyResponse, target: string, number: number) {
+  const unknown = { state: "UNKNOWN" };
+  if ([main, graph].some(r => r.status !== 200 || r.served !== "upstream" || r.link !== null) ||
+      !main.source || main.source !== graph.source || main.evidenceIdentity !== graph.evidenceIdentity) return unknown;
+  const rest = restState.safeParse(main.data);
+  const parsed = queueState.safeParse(graph.data);
+  if (!rest.success || !parsed.success) return unknown;
+  const m = rest.data;
+  const repo = parsed.data.data.repository, p = repo.pullRequest;
+  const name = target.toLowerCase();
+  if (m.number !== number || p.number !== number || p.id !== m.node_id ||
+      repo.nameWithOwner.toLowerCase() !== name || repo.databaseId !== p.headRepository.databaseId ||
+      [m.base, m.head].some(ref => ref.repo.id !== repo.databaseId || ref.repo.full_name.toLowerCase() !== name) ||
+      m.head.ref !== p.headRefName || m.head.sha !== p.headRefOid || m.base.ref !== p.baseRefName ||
+      m.base.sha !== p.baseRefOid || [p.headRefOid, p.baseRefOid].includes("0".repeat(40))) return unknown;
+  const entry = p.mergeQueueEntry, queue = repo.mergeQueue;
+  if (p.isInMergeQueue !== !!entry || queue?.id === p.id) return unknown;
+  if (!entry) return { state: "NOT_QUEUED", served: graph.served };
+  if (!queue || entry.pullRequest.id !== p.id || entry.id === p.id || entry.id === queue.id) return unknown;
+  const status = mergeStatus(p);
+  return { ...status.merge_queue, served: graph.served, queue_id: queue.id, queue_entry_id: entry.id };
+}
 
 /** Missing fields, partial GraphQL responses and cached negatives prove nothing. */
 export function confirmsUnqueued(response: ProxyResponse, expected: {

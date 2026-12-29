@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { matchesUrl } from "./read-evidence";
 import type { Kit } from "./toolkit";
 
 const id = z.number().int().positive();
@@ -30,7 +31,8 @@ function requireRead(ok: unknown): asserts ok {
   if (!ok) throw Error("Incomplete or changed PR evidence. Stop and report.");
 }
 // Never request a URL from a response. Reconstruct the next request from fixed inputs.
-function continuation(link: string | null, page: number, chain: { last?: number }): boolean {
+export function continuation(link: string | null, page: number, chain: { last?: number },
+  limits: { maxPage: number; reviews?: { collections: readonly string[]; perPage: number } } = { maxPage: 30 }): boolean {
   if (!link) {
     requireRead(chain.last === undefined || chain.last === page);
     return false;
@@ -38,17 +40,26 @@ function continuation(link: string | null, page: number, chain: { last?: number 
   const seen = new Set<string>();
   for (const part of link.split(",")) {
     const match = /^<([^>]+)>;\s*rel="(prev|next|first|last)"$/.exec(part.trim());
-    requireRead(match && !seen.has(match[2]));
+    requireRead(match && !seen.has(match[2]) && URL.canParse(match[1]));
     seen.add(match[2]);
     const url = new URL(match[1]);
     const pages = url.searchParams.getAll("page");
-    requireRead(pages.length === 1 && /^[1-9]\d*$/.test(pages[0]));
+    requireRead(pages.length === 1 && /^[1-9]\d*$/.test(pages[0]) && Number.isSafeInteger(+pages[0]));
+    if (limits.reviews) {
+      // Check the original link, including last. URL parsing alone normalizes path segments.
+      const { collections, perPage } = limits.reviews;
+      const pg = "page=" + pages[0], size = "per_page=" + perPage;
+      requireRead(collections.some(collection =>
+        matchesUrl(match[1], collection + "?" + pg + "&" + size) ||
+        matchesUrl(match[1], collection + "?" + size + "&" + pg)));
+      requireRead(page > 1 || match[2] !== "first");
+    }
     if (match[2] === "next") requireRead(+pages[0] === page + 1);
     if (match[2] === "first") requireRead(+pages[0] === 1);
     if (match[2] === "prev") requireRead(+pages[0] === page - 1);
     if (match[2] === "last") {
       const last = Number(pages[0]);
-      requireRead(last > page && last <= 30 && (chain.last === undefined || chain.last === last));
+      requireRead(last > page && last <= limits.maxPage && (chain.last === undefined || chain.last === last));
       chain.last = last;
     }
   }
