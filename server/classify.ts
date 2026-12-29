@@ -97,6 +97,8 @@ export function classifyRest(methodIn: string, pathIn: string, body?: unknown, q
 
 const MUTATION_ACTIONS: Record<string, Action> = {
   mergePullRequest: "merge",
+  enqueuePullRequest: "merge",
+  dequeuePullRequest: "merge",
   enablePullRequestAutoMerge: "merge",
   addComment: "comment",
   addPullRequestReviewComment: "comment",

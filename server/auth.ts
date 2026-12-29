@@ -56,10 +56,12 @@ export function diagnose(status: number, stage: CallStage): string {
 }
 
 
+export type Installation = Pick<AppCredentials, "appId" | "installationId">;
+
 export interface TokenSource {
   readonly id: SourceId;
   configured(): boolean | Promise<boolean>;
-  token(strict?: boolean): Promise<string>;
+  token(strict?: boolean, expected?: Installation): Promise<string>;
   /** Drop any cached token (after a 401). */
   invalidate(): void;
 }
@@ -128,7 +130,7 @@ export class GhCliSource implements TokenSource {
 /** A GitHub App installation: a JWT is exchanged for an installation token, kept until five minutes before it expires. */
 export class AppSource implements TokenSource {
   readonly id = "app" as const;
-  private cached: { token: string; expiresAt: number } | null = null;
+  private cached: (Installation & { token: string; expiresAt: number; strict: boolean }) | null = null;
   private inflight: Promise<string> | null = null;
 
   constructor(
@@ -144,9 +146,15 @@ export class AppSource implements TokenSource {
     return !!c && !!c.appId && !!c.installationId && !!c.privateKey;
   }
 
-  async token(strict = false): Promise<string> {
-    if (this.cached && this.cached.expiresAt - this.clock() > 300_000) return this.cached.token;
-    if (strict) return this.refresh(true);
+  async token(strict = false, expected?: Installation): Promise<string> {
+    // A reviewed write can only reuse a redirect-free exchange for this installation.
+    const current = expected ? this.credentials() : undefined;
+    if (expected && (current?.appId !== expected.appId || current.installationId !== expected.installationId))
+      throw new AuthError("App installation changed.");
+    const cached = this.cached;
+    if (cached && cached.expiresAt - this.clock() > 300_000 && (!expected ||
+        (cached.strict && cached.appId === expected.appId && cached.installationId === expected.installationId))) return cached.token;
+    if (strict || expected) return this.refresh(true, current);
     this.inflight ??= this.refresh().finally(() => {
       this.inflight = null;
     });
@@ -157,12 +165,12 @@ export class AppSource implements TokenSource {
     this.cached = null;
   }
 
-  private async refresh(strict = false): Promise<string> {
-    const c = this.credentials();
-    if (!c || !this.configured()) throw new AuthError(`${this.label()}: the credentials are not configured.`);
+  private async refresh(strict = false, c = this.credentials()): Promise<string> {
+    if (!c?.appId || !c.installationId || !c.privateKey) throw new AuthError(`${this.label()}: the credentials are not configured.`);
+    const { appId, installationId } = c;
     let jwt: string;
     try {
-      jwt = createAppJwt(c.appId, c.privateKey, this.clock());
+      jwt = createAppJwt(appId, c.privateKey, this.clock());
     } catch {
       throw new AuthError(`${this.label()}: the private key is not a valid PEM key.`);
     }
@@ -170,7 +178,7 @@ export class AppSource implements TokenSource {
     let response: Awaited<ReturnType<FetchFn>>;
     let text: string;
     try {
-      response = await this.fetchFn(`${this.apiBase}/app/installations/${encodeURIComponent(c.installationId)}/access_tokens`, {
+      response = await this.fetchFn(`${this.apiBase}/app/installations/${encodeURIComponent(installationId)}/access_tokens`, {
         method: "POST", ...(strict ? { redirect: "error" as const } : {}),
         headers: { Authorization: `Bearer ${jwt}`, Accept: "application/vnd.github+json", "User-Agent": "paseo-github-proxy" },
       });
@@ -189,7 +197,8 @@ export class AppSource implements TokenSource {
     }
     if (strict && (typeof parsed?.token !== "string" || !parsed.token)) throw new AuthError("Invalid App token response");
     if (!parsed.token) throw new AuthError(`${this.label()}: GitHub returned no installation token.`);
-    this.cached = { token: parsed.token, expiresAt: parsed.expires_at ? Date.parse(parsed.expires_at) : this.clock() + 3_600_000 };
+    this.cached = { appId, installationId, strict, token: parsed.token,
+      expiresAt: parsed.expires_at ? Date.parse(parsed.expires_at) : this.clock() + 3_600_000 };
     return parsed.token;
   }
 }

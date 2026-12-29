@@ -4,6 +4,8 @@ Agents list and read pull requests, issues, commits, files, checks, releases, wo
 
 ## How it works
 
+Reviewed queue entry and rollback require the same active GitHub App installation explicitly mapped to the owner, plus read and merge permission. Use `github_get_pr` with `reviewed_queue=true` to get the `queue_binding` required by both operations. These reads and operations never use the CLI or credential fallback. The PR, queue and optional review pages with commit IDs bypass the cache.
+
 The tools run inside the Paseo daemon and are added to every agent when its session opens. Each call is checked in this order: the allowed owners list, then the policy, then the cache. Reads younger than the cache lifetime (30 seconds by default) are answered locally. Older reads are revalidated with the saved ETag, which costs no rate limit when nothing changed. The cache is also saved on disk, so it survives a restart. When GitHub rate limits the active credentials, the agent gets a clear "retry at HH:MM" error, or a stale cached answer where one exists.
 
 A denied call returns a message that names the rule and the reason, so the agent stops retrying.

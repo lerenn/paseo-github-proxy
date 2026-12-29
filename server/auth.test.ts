@@ -57,6 +57,22 @@ describe("AppSource", () => {
     await s.token();
     expect(fetchFn).toHaveBeenCalledTimes(2);
   });
+  it("binds reviewed tokens to the exact installation and a redirect-free exchange", async () => {
+    const current = { ...creds };
+    const fetch = vi.fn<FetchFn>(async () => res(201, { token: "fixture-" + current.installationId }));
+    const s = new AppSource(() => current, fetch);
+    await s.token();
+    const expected = { appId: "1", installationId: "9" };
+    expect(await s.token(true, expected)).toBe("fixture-9");
+    expect(fetch.mock.calls[1][1].redirect).toBe("error");
+    await s.token(true, expected);
+    current.installationId = "10";
+    await expect(s.token(true, expected)).rejects.toThrow(/installation changed/);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(await s.token(true, { ...expected, installationId: "10" })).toBe("fixture-10");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
   it("shares one exchange between concurrent calls", async () => {
     const fetchFn = vi.fn<FetchFn>(async () => res(201, { token: "t", expires_at: "2099-01-01T00:00:00Z" }));
     const s = new AppSource(() => creds, fetchFn);

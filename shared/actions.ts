@@ -36,7 +36,7 @@ export const ACTION_INFO: Record<Action, { label: string; hint: string; risk: "s
   create_issue: { label: "Create issue", hint: "Open new issues.", risk: "low" },
   create_pr: { label: "Create PR", hint: "Open new pull requests.", risk: "low" },
   update_pr: { label: "Update PR", hint: "Edit, close, reopen, label, assign and lock pull requests and issues; mark a PR ready or draft; request reviewers; edit or delete comments.", risk: "medium" },
-  merge: { label: "Merge", hint: "Merge pull requests, enable auto-merge, sync a fork with its upstream.", risk: "high" },
+  merge: { label: "Merge", hint: "Merge pull requests, enqueue or dequeue them, enable auto-merge, sync a fork with its upstream.", risk: "high" },
   delete_branch: { label: "Delete branch", hint: "Delete branches.", risk: "high" },
   force_push: { label: "Force push", hint: "Rewrite a ref with a non fast-forward update.", risk: "high" },
   create_branch: { label: "Create branch", hint: "Create branches and tags (git refs) from an existing commit.", risk: "low" },

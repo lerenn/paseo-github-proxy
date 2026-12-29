@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ProxyError } from "./proxy";
+import { reviewedQueue } from "./reviewed-queue";
 import { PR_STATE_QUERY, REQUIRES_QUEUE_QUERY, queueResult } from "./mergequeue";
 import { clip, clipText, encPath, issue, need, page, pagination, repoField, served, type Kit } from "./toolkit";
 
@@ -15,6 +16,7 @@ const MERGE_METHODS = { merge: "MERGE", squash: "SQUASH", rebase: "REBASE" } as 
 /** Commits, files, branches, issue edits and pull request management. */
 export function prTools(kit: Kit): AgentToolDefinition[] {
   const { tool, get, write, gql } = kit;
+  const manageQueue = reviewedQueue(kit.proxy);
   const base64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
 
   const file = (f: any) => ({ filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions, patch: f.patch?.slice(0, 4000) });
@@ -150,20 +152,36 @@ export function prTools(kit: Kit): AgentToolDefinition[] {
 
     tool(
       "github_pr_manage",
-      "Manage a pull request beyond editing it. operation: ready (mark ready for review), draft (convert to draft), update_branch (merge the base into the head; optional sha), auto_merge (enable auto-merge, or add the pull request to the merge queue when the base branch requires one; merge_method applies to auto-merge only), disable_auto_merge, request_reviewers / remove_reviewers (reviewers and team_reviewers), reply (reply to a review comment, comment_id from github_get_pr comments), resolve_thread / unresolve_thread (thread_id from github_get_pr include threads). auto_merge and disable_auto_merge return {number, queued, auto_merge: {enabled, method, enabled_by?}, merge_queue: {state, position?, estimated_time_to_merge?} or {state: NOT_QUEUED}, merged, reason?}; reason says why it was not queued (conflicts, failing checks, missing reviews, draft, behind). Then poll with one github_get_pr call (it returns merged and merge_queue), or wait with github_subscribe (events merge_queue_destroyed, pr_merged, pr_auto_merge) instead of polling.",
+      "Manage a pull request. enqueue and dequeue require repo, number, reviewed base branch, full head sha and queue_binding from github_get_pr with reviewed_queue=true. " +
+      "Use the same active GitHub App installation explicitly mapped to the owner. No CLI or fallback. " +
+      "enqueue atomically checks the reviewed head with enqueuePullRequest expectedHeadOid. " +
+      "The returned queue_entry_id comes from the fresh post-mutation readback and must match the mutation result. " +
+      "dequeue needs that queue_entry_id from the same agent and workspace in this runtime. GitHub removes by PR ID only, so dequeue is not atomic against head or entry changes. " +
+      "Neither operation enables auto-merge. Stop on any error or uncertain effect. Do not retry. " +
+      "Other operations include ready, draft, update_branch (optional sha), auto_merge (enable auto-merge or join a required queue), disable_auto_merge, " +
+      "request_reviewers / remove_reviewers (reviewers and team_reviewers), reply (comment_id from github_get_pr comments), " +
+      "resolve_thread / unresolve_thread (thread_id from github_get_pr include threads). " +
+      "auto_merge and disable_auto_merge return {number, queued, auto_merge, merge_queue, merged, reason?}. " +
+      "Check progress with github_get_pr or wait with github_subscribe (merge_queue_destroyed, pr_merged, pr_auto_merge).",
       z.object({
-        operation: z.enum(["ready", "draft", "update_branch", "auto_merge", "disable_auto_merge", "request_reviewers", "remove_reviewers", "reply", "resolve_thread", "unresolve_thread"]),
-        repo: repoField,
+        operation: z.enum(["ready", "draft", "update_branch", "enqueue", "dequeue", "auto_merge", "disable_auto_merge", "request_reviewers", "remove_reviewers", "reply", "resolve_thread", "unresolve_thread"]),
+        repo: repoField.describe("owner/name. Required for enqueue and dequeue. Other operations default to the working repository."),
         number: z.number().int().describe("The pull request number."),
         merge_method: z.enum(["merge", "squash", "rebase"]).optional().describe("auto_merge. Default merge."),
         reviewers: z.array(z.string()).optional().describe("request_reviewers/remove_reviewers: logins."),
         team_reviewers: z.array(z.string()).optional().describe("request_reviewers/remove_reviewers: team slugs."),
-        sha: z.string().optional().describe("update_branch: refuse if the head is not this commit."),
+        sha: z.string().optional().describe("enqueue/dequeue require the full 40-character lowercase reviewed head SHA. Optional for update_branch."),
+        base: z.string().optional().describe("enqueue/dequeue require the reviewed target branch name."),
+        queue_binding: z.string().optional().describe("enqueue/dequeue require the exact App binding returned by github_get_pr with reviewed_queue=true."),
+        queue_entry_id: z.string().optional().describe("dequeue only. Exact ID returned by this agent's enqueue in the current plugin runtime."),
         comment_id: z.number().int().optional().describe("reply: the review comment to reply to."),
         body: z.string().optional().describe("reply: the text."),
         thread_id: z.string().optional().describe("resolve_thread/unresolve_thread."),
       }),
-      async (i, _ctx, c) => {
+      async (i, ctx, c) => {
+        if (i.operation === "enqueue" || i.operation === "dequeue") return clip(await manageQueue(i, ctx, c));
+        if (i.base !== undefined || i.queue_entry_id !== undefined || i.queue_binding !== undefined)
+          throw new ProxyError("invalid", "Queue fields require enqueue or dequeue. Do not retry.");
         const target = await c.repo(i.repo);
         const [owner, name] = target.split("/") as [string, string];
         const url = `/repos/${target}/pulls/${i.number}`;

@@ -16,7 +16,7 @@ Tools with an `operation` input group related commands so the tool list stays sh
 | gh command | proxy tool or action | status | reason |
 | --- | --- | --- | --- |
 | `pr list` | `github_list_prs` (`read`) | covered | |
-| `pr view` | `github_get_pr` (`read`; include files, commits, reviews, comments, threads, diff) | covered, extended | |
+| `pr view` | `github_get_pr` (`read`, include files, commits, reviews, comments, threads, diff) | covered, extended | [Verify entry IDs and review commits](../README.md#verify-a-queue-entry-and-reviews) with `page`, `per_page` and `reviews_pagination`. |
 | `pr diff` | `github_get_pr` include `diff`; `github_commits` compare with `diff` | added | |
 | `pr create` | `github_create_pr` (`create_pr`) | covered | |
 | `pr edit` (title, body, base) | `github_update_pr` (`update_pr`) | covered | |
@@ -25,6 +25,7 @@ Tools with an `operation` input group related commands so the tool list stays sh
 | `pr close`, `pr reopen` | `github_update_pr` state (`update_pr`) | covered | |
 | `pr ready`, `pr ready --undo` | `github_pr_manage` ready, draft (`update_pr`) | added | REST has no endpoint; uses GraphQL |
 | `pr merge` | `github_merge_pr` (`merge`) | covered | |
+| Reviewed queue entry and explicit rollback | `github_pr_manage` enqueue, dequeue (`read` and `merge`) | covered | [Queue-only operations](../README.md#reviewed-merge-queue) require an explicitly mapped active App installation, the full head SHA and target branch. Enqueue binds `expectedHeadOid`. Dequeue requires this agent's verified entry and removes by PR ID without an atomic guard. |
 | `pr merge --auto`, `--disable-auto` | `github_pr_manage` auto_merge, disable_auto_merge (`merge`) | added | Enqueues when the base branch has a merge queue. Returns `{queued, auto_merge, merge_queue, merged, reason?}`; poll with `github_get_pr` (`merged`, `merge_queue`) or wake on `github_subscribe` (`merge_queue_destroyed`, `pr_merged`). A direct `github_merge_pr` refused with HTTP 405 by a queue says to use auto_merge. |
 | `pr review` | `github_review_pr` (`review`) | covered | |
 | `pr comment` | `github_comment` (`comment`) | covered | |

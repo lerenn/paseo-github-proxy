@@ -133,10 +133,10 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_list_branches` | List branches. | `read` |
 | `github_delete_branch` | Delete a branch. | `delete_branch` |
 | `github_list_prs` | List pull requests. | `read` |
-| `github_get_pr` | One pull request with merged, auto_merge and (when queued) merge_queue; include files, commits, reviews, comments, review threads or the raw diff. | `read` |
+| `github_get_pr` | One pull request with merged, auto_merge and verified merge_queue state. Include files, commits, paged reviews with commit IDs, comments, threads or the raw diff. [Reviewed queue reads](#reviewed-merge-queue) allow reviews only. | `read` |
 | `github_create_pr` | Open a pull request. | `create_pr` |
 | `github_update_pr` | Edit, close or reopen a pull request. | `update_pr` |
-| `github_pr_manage` | Ready or draft, update the branch, auto-merge or enqueue in a merge queue (explicit queued, merge_queue, merged, reason result), request reviewers, reply to a review comment, resolve or unresolve a thread. | update_pr, merge, comment or review, by operation |
+| `github_pr_manage` | [Enqueue a reviewed head or roll it back](#reviewed-merge-queue), manage auto-merge, mark ready or draft, update the branch, request reviewers, reply or resolve review threads. | read and merge for enqueue/dequeue. Other operations use update_pr, merge, comment or review |
 | `github_merge_pr` | Merge a pull request; pass sha to refuse if the branch moved. | `merge` |
 | `github_review_pr` | Approve, request changes or comment, with optional line comments. | `review` |
 | `github_comment` | Comment on an issue or pull request. | `comment` |
@@ -161,7 +161,32 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_subscribe` | Ask to be woken by a GitHub event instead of polling: subscribe, list, unsubscribe. Needs the webhook listener. | subscribe_events (subscribe only) |
 | `github_api` | REST or GraphQL for what the others do not cover. REST GET accepts URL-encoded inline key=value pairs such as `/repos/owner/name/pulls?state=open`. Nonempty `params` override matching keys. | generic_api_read / generic_api_write + the specific action |
 
-`repo` can be omitted: it is inferred from the agent's working directory (`origin` remote).
+Where optional, `repo` defaults to the agent's working directory (`origin` remote).
+
+### Reviewed merge queue
+
+Start with `github_get_pr` and `reviewed_queue=true`. Only `reviews` may be included. Save the top-level `queue_binding` and compare it on every page, subsequent read and receipt. This nonsecret fingerprint identifies the local configuration entry, App ID and installation ID. It grants no permissions. Exactly one active GitHub App must explicitly serve the owner. The CLI, default-only mappings and credential fallback are excluded.
+
+For admission, require `mergeable=true` on the reviewed PR. A blocked PR can report `true`, `false` or `null`. Stop on false, unknown, conflicting evidence or enabled auto-merge. The reviewed read never changes auto-merge.
+
+Read CI with `github_checks` using the explicit `repo`, full approved head SHA as `ref` and saved `queue_binding`. Check the returned pins and evaluate every row. `complete: true` confirms inventory completeness only. When `statuses_present: false`, the pending aggregate reflects an empty status list. Check runs and required contexts still matter. The read stops on partial data, conflicting commit or check links, pagination, more than 100 rows in either inventory, or oversized output.
+
+Use `github_pr_manage` after review, checks and approvals on the exact head. Both queue operations require `read` and `merge`, the saved `queue_binding`, an explicit `repo`, PR `number`, target branch `base` and the full 40-character lowercase head `sha`. Use an open, ready, same-repository PR targeting a branch with a queue. Auto-merge must be off.
+
+- `enqueue` requires an unqueued PR. It passes the verified PR node ID and `expectedHeadOid` to `enqueuePullRequest` for an atomic head check. Save `queue_entry_id` from the fresh post-mutation readback. It must match the entry returned by the mutation.
+- `dequeue` is an explicit rollback. Supply the same inputs and that `queue_entry_id`. The same agent and workspace must have a matching verified enqueue in this plugin runtime. One attempt consumes the record. GitHub removes by PR ID only. A replacement entry or head change can race the request, so dequeue is **not atomic**. The result identifies the entry observed before removal.
+
+Both operations check the repository, PR, head, target branch and tip, queue and membership before and after the write. A queued result confirms membership at readback. Keep monitoring the merge separately. On a denial, changed state or incomplete evidence, stop. A dispatched write may have taken effect. Reconcile independently without retrying or switching credentials. These operations never enable auto-merge or merge directly. Legacy `auto_merge` and `disable_auto_merge` remain separate.
+
+#### Verify a queue entry and reviews
+
+`github_get_pr` uses `read` alone. It fetches fresh PR, queue and requested review data through the active source without cache, redirects, retries or fallback. Keep `reviewed_queue=true` to require the same App path. Compare `merge_queue.queue_entry_id`, `merge_queue.queue_id`, `pull_request_id`, repository IDs, PR number, branch names and both SHAs with the enqueue receipt. A different entry at the same position is a replacement. A read grants no rollback authority. Stop on `UNKNOWN`, missing fields, any mismatch or an error.
+
+For a confirmed merge, require a closed PR with explicit `merged=true`, a valid `merged_at` and the actual `merge_commit_sha`. Compare the target and head to the approved pins. Partial evidence or conflicting merge fields stop the read. The proxy omits the test merge SHA on an open PR.
+
+Use `include: ["reviews"]` with `page` starting at 1 and a fixed `per_page` (1–100, default 100). The `reviews` array retains each review's user, state, body and submission time and adds `id` and the original `commit_id`. Compare that SHA with the exact reviewed head. Earlier reviews can belong to other commits. Supplied review links must identify the same PR and review. Every pagination link, including the last, must name this PR’s reviews with the same page size and no extra filters.
+
+`reviews_pagination.complete` is true only when this response contains the whole history. For multiple pages require `page_complete` on each page, follow each `next_page` in order, and check unchanged PR pins, unique review IDs and consistent `last_page` values. Stop on missing or conflicting evidence. A short final page has `has_more: false`. A full page without a next link has `has_more: null` and needs an earlier explicit matching last page. Pages are separate observations. A clipped result cannot certify reviews.
 
 ### Installation diagnostics and repository permissions
 

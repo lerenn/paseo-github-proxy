@@ -84,6 +84,10 @@ export function need<T>(value: T | undefined | null, name: string, operation?: s
 
 export interface Call {
   ctx: CallContext;
+  readonly workspaceId: string | null;
+  readonly lifetime?: AbortSignal;
+  /** Synchronous final check after the handler has rendered its result. */
+  settle?(): void;
   repo(given: string | undefined): Promise<string>;
 }
 
@@ -110,6 +114,8 @@ export function createKit(deps: ToolsDeps): Kit {
   const makeCall = (ctx: AgentToolContext, name: string): Call => ({
     ctx: { agentId: ctx.agent.id, agentTitle: ctx.agent.title ?? ctx.agent.id, tool: name,
       beforeEvidenceRead: deps.beforeEvidenceRead, retainEvidenceCheck: deps.retainEvidenceCheck },
+    // The server supplies the plugin lifetime even when no publication issuer is bound.
+    workspaceId: ctx.agent.workspaceId, lifetime: deps.publisher?.lifetime,
     async repo(given) {
       const value = (given ?? "").trim() || repoFromRemote(await remoteOf(ctx.agent.cwd));
       if (!value.includes("/") && !/\s/.test(value)) throw new ProxyError("invalid", "Pass repo as owner/name (it could not be inferred from the working directory).");
@@ -128,7 +134,10 @@ export function createKit(deps: ToolsDeps): Kit {
         async execute(args, ctx): Promise<AgentToolResult> {
           try {
             deps.onContext?.(ctx.paseo);
-            return { text: await run(args, ctx, makeCall(ctx, name)) };
+            const call = makeCall(ctx, name);
+            const text = await run(args, ctx, call);
+            call.settle?.();
+            return { text };
           } catch (error) {
             if (error instanceof ProxyError) return { isError: true, text: error.message };
             return { isError: true, text: `${name} failed: ${(error as Error).message}` };
