@@ -5,20 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute, { createProxy } from "../index.server";
 import { clientApiStatusRpc, clientTokenRpc, activityRpc, appCredentialsClearRpc, appCredentialsSaveRpc, subscriptionsRpc, webhookSecretRpc, webhookStatusRpc, configGetRpc, configSaveRpc, dryRunRpc, overviewRpc, sourceCheckRpc } from "../shared/contracts";
 import { defaultConfig, presetPolicy } from "../shared/config";
+import { GitHelperFallbacks } from "./githelpers";
 import { HARD_RULE_MESSAGE } from "./hardrule";
 import { SOFT_RULE_METADATA_KEY, SOFT_RULE_PROMPT } from "./tools";
 
 let home: string;
 beforeEach(() => {
   home = mkdtempSync(path.join(tmpdir(), "ghp-home-"));
-  process.env.PASEO_HOME = home;
-  process.env.GIT_CONFIG_GLOBAL = "/dev/null"; // no fallbacks from the machine running the tests
-  process.env.GIT_CONFIG_SYSTEM = "/dev/null";
+  vi.stubEnv("PASEO_HOME", home);
 });
 afterEach(() => {
-  delete process.env.PASEO_HOME;
-  delete process.env.GIT_CONFIG_GLOBAL;
-  delete process.env.GIT_CONFIG_SYSTEM;
+  vi.unstubAllEnvs();
   rmSync(home, { recursive: true, force: true });
 });
 
@@ -73,7 +70,10 @@ describe("server entry", () => {
     expect(await hook({ request: request({ purpose: "history" }) }, {})).toBeUndefined();
   });
 
-  it("client API: injects nothing while off, then the proxy URL, token and git helper for sessions opened after", async () => {
+  it("client API: injects nothing while off, then the proxy URL, token and git helper for sessions opened after", async ({ onTestFinished }) => {
+    // This case starts with no fallbacks, regardless of repository or process Git settings.
+    const fallbacks = vi.spyOn(GitHelperFallbacks.prototype, "list").mockResolvedValue([]);
+    onTestFinished(() => fallbacks.mockRestore());
     const { hooks, rpc, cleanup } = load();
     const hook = hooks.get("agent.open.before")!;
     expect((await hook({ request: request() }, {})).env).toEqual({});
@@ -92,6 +92,7 @@ describe("server entry", () => {
     const pem = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } }).privateKey;
     await rpc(appCredentialsSaveRpc, { organization: "Org", appId: "1", installationId: "2", owners: ["acme"], privateKey: pem });
     const env = (await hook({ request: request({ env: { KEEP: "1" } }) }, {})).env;
+    expect(fallbacks).toHaveBeenCalled();
     expect(env).toMatchObject({ KEEP: "1", GH_PROXY_URL: "http://127.0.0.1:38788", GH_PROXY_TOKEN: token, GIT_CONFIG_COUNT: "3", GIT_CONFIG_KEY_0: "credential.https://github.com.helper", GIT_CONFIG_VALUE_0: "", GIT_CONFIG_KEY_2: "credential.https://github.com.useHttpPath", GIT_CONFIG_VALUE_2: "true" });
     expect(env.GIT_CONFIG_VALUE_1).toBe(`!'${process.execPath}' '${path.join(home, "plugin-data", "lerenn", "paseo-github-proxy", "git-credential-helper.mjs")}'`);
         const appended = (await hook({ request: request({ env: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "a.b", GIT_CONFIG_VALUE_0: "c" } }) }, {})).env;
