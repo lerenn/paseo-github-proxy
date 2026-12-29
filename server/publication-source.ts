@@ -26,7 +26,16 @@ export const approvalSchema = z.strictObject({
   issuedAt: z.number().int().positive(), expiresAt: z.number().int().positive(),
 });
 export type Approval = z.infer<typeof approvalSchema>;
-export function operationId(a: Approval) {
+// The standalone path records facts about an attempted publication, never an
+// operator-issued descriptor. The caller cannot select its identity or App.
+export const targetSchema = approvalSchema.omit({
+  version:true, custody:true, action:true, generation:true, expected:true,
+});
+export type Target = z.infer<typeof targetSchema>;
+export const reviewedSchema = targetSchema.omit({
+  origin:true, agentId:true, workspaceId:true, appId:true, installationId:true, issuedAt:true, expiresAt:true,
+}).describe("Approved pins only. The Proxy reads the matching private export from the authenticated workspace.");
+export function operationId(a: Target) {
   parseRepo(a.repo);
   requireProof(a.repo === a.repo.toLowerCase() && !a.repo.toLowerCase().endsWith(".git") && a.base !== a.topic && a.head !== a.parent);
   requireProof(a.expiresAt > a.issuedAt && a.expiresAt - a.issuedAt <= 86_400_000);
@@ -85,7 +94,7 @@ function person(line: string, role: string) {
 }
 
 /** Consume this very buffer. Never reopen the export by path after checking its digest. */
-export function verifySource(a: Approval, bytes: Buffer) {
+export function verifySource(a: Target, bytes: Buffer) {
   requireProof(bytes.length === a.bytes && digest(bytes) === a.sha256);
   const {base, files, commit, prior} = payload.parse(JSON.parse(decode(bytes)));
   requireProof(objectId("commit", prior) === a.parent && objectId("commit", commit) === a.head);

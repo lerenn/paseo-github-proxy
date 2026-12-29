@@ -1,4 +1,4 @@
-import { publicationStore } from "./publication-store";
+import { reviewedStore, publicationStore } from "./publication-store";
 import { ScriptWatches } from "./watch";
 import path from "node:path";
 import { ActivityLog } from "./activity";
@@ -34,9 +34,11 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
   const gh = new GhCliSource();
   const apps = new AppPool(store, fetchFn);
   const proxy = new GithubProxy({ config: () => store.get(), gh, apps, fetch: fetchFn, cache, tracker, activity });
-  const publisher = publicationStore({
+  const roots = {
     approvals: "/run/proxy-approvals", journal: "/var/lib/proxy-publish", ledger: "/var/lib/proxy-publish-generations",
-  }, Date.now);
+  };
+  const publisher = publicationStore(roots, Date.now);
+  const reviewed = reviewedStore(path.resolve(dir, "reviewed-topics"), roots, Date.now);
   const lifetime = new AbortController();
   const subscriptions = new SubscriptionStore(path.join(dir, "subscriptions.json"));
 
@@ -81,7 +83,7 @@ export function createRuntime(dir = dataDir(), fetchFn: FetchFn = nodeFetch) {
   );
 
   return {
-    publisher, lifetime, git, gitFallbacks: new GitHelperFallbacks(), clientApi, ensureHelper, store, cache, tracker, activity, gh, apps, proxy, subscriptions, wake, webhooks,
+    publisher, reviewed, lifetime, git, gitFallbacks: new GitHelperFallbacks(), clientApi, ensureHelper, store, cache, tracker, activity, gh, apps, proxy, subscriptions, wake, webhooks,
     /** Remembers the SDK handle of the context a hook, tool or RPC runs in. */
     capturePaseo(handle: AgentSender | undefined): void {
       if (handle) paseo = handle;

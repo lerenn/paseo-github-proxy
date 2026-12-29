@@ -1,9 +1,9 @@
 import { z } from "zod";
 import type { Action } from "../shared/actions";
 import { ProxyError } from "./proxy";
-import { digest, requestSchema, requireProof, verifySource } from "./publication-source";
+import { digest, requireProof, verifySource } from "./publication-source";
 import { isDeepStrictEqual } from "node:util";
-import { withIssuer, publicationInput, ProtocolFailure, type Publisher } from "./publication-host";
+import { withPublication, publicationInput, ProtocolFailure, type Publisher } from "./publication-host";
 import type { Stage, Stop } from "./publication-store";
 import type { Kit } from "./toolkit";
 
@@ -20,19 +20,17 @@ const write: Action[] = [...read, "generic_api_write", "create_branch", "write_f
 
 export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
   return tool("github_publish_commit",
-    "Create one new unprotected topic for a reviewed local commit by approved operation ID. " +
-    "Preflight checks local dependencies without an operation ID and never authorizes a write. Status reads local receipts. Reconcile checks current remote evidence without writing. Never repeat a publication.",
-    publicationInput, (input, ctx, call) => withIssuer(publisher, ctx, publicationInput.parse(input),
-      (a, writing) => proxy.publicationGuard(a, writing ? write : read), async (store, expected, fence) => {
+    "Publish a reviewed commit once to a new unprotected topic after required human approval, independent review and live QA. " +
+    "For publish pass reviewed with the exact pins of the private workspace export. Never pass source, paths or an operation with reviewed. " +
+    "Status reads the returned receipt by operation. Preflight and reconcile are legacy host checks. Stop on any failure. No retries.",
+    publicationInput, (input, ctx, call) => withPublication(publisher, ctx, publicationInput.parse(input),
+      (a, writing) => proxy.publicationGuard(a, writing ? write : read), repo => proxy.publicationApp(repo),
+      async (operation, publishing, open, expected, fence, prepared) => {
       let phase = "admission";
       let delivery: Stop["delivery"] = "local";
       let saveStop: ((detail: Stop) => void) | undefined;
-      let operation = "";
       try {
-        const request = requestSchema.parse(input);
-        operation = request.operation;
-        const publishing = request.action === "publish";
-        const record = store.open(operation);
+        const record = open();
         requireProof(isDeepStrictEqual(record.approval, expected) && record.binding === digest(JSON.stringify(expected)));
         const a = expected;
         const caller = () => requireProof(!ctx.signal.aborted && !publisher.lifetime.aborted &&
@@ -123,7 +121,7 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         }
         requireProof(!last);
         phase = "source";
-        const source = verifySource(a, record.source());
+        const source = prepared ?? verifySource(a, record.source());
         phase = "claim";
         check();
         record.consume();

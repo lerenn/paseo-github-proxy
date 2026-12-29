@@ -3,8 +3,8 @@ import { z } from "zod";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
 import type { FetchFn } from "./auth";
 import { ProxyError } from "./proxy";
-import { approvalSchema, digest, operationId, requestSchema, requireProof, type Approval } from "./publication-source";
-import type { PublicationStore } from "./publication-store";
+import { approvalSchema, digest, operationId, requestSchema, requireProof, reviewedSchema, targetSchema, verifySource, type Target } from "./publication-source";
+import type { Publication, PublicationStore, reviewedStore } from "./publication-store";
 
 type Mode = "publish" | "reconcile";
 type Settlement = { outcome: "verified" | "unknown"; observation?: string };
@@ -46,6 +46,7 @@ export interface PublicationHost {
 }
 export interface Publisher {
   store: PublicationStore;
+  reviewed?: ReturnType<typeof reviewedStore>;
   issuer?: PublicationHost;
   lifetime: AbortSignal;
   now(): number;
@@ -53,8 +54,11 @@ export interface Publisher {
 
 export const publicationInput = z.strictObject({
   operation: requestSchema.shape.operation.optional(),
+  reviewed: reviewedSchema.optional(),
   action: requestSchema.shape.action.or(z.literal("preflight")),
-}).refine(r => (r.action === "preflight") === (r.operation === undefined));
+}).refine(r => r.reviewed !== undefined
+  ? r.action === "publish" && r.operation === undefined
+  : (r.action === "preflight") === (r.operation === undefined));
 
 function handoff(lease: PublicationLease, current: () => void): (fetch: FetchFn) => FetchFn {
   return fetch => async (url, init) => {
@@ -81,10 +85,12 @@ function handoff(lease: PublicationLease, current: () => void): (fetch: FetchFn)
   };
 }
 
-type Run = (store: PublicationStore, expected: Approval, send: (fetch: FetchFn) => FetchFn) => Promise<Answer>;
+type Run = (operation: string, publishing: boolean, open: () => Publication<Target>,
+  expected: Target, send: (fetch: FetchFn) => FetchFn, prepared?: ReturnType<typeof verifySource>) => Promise<Answer>;
 
-export async function withIssuer(publisher: Publisher, ctx: AgentToolContext, input: z.infer<typeof publicationInput>,
-  guard: (approval: Approval, writing: boolean) => () => void, run: Run): Promise<string> {
+export async function withPublication(publisher: Publisher, ctx: AgentToolContext, input: z.infer<typeof publicationInput>,
+  guard: (target: Target, writing: boolean) => () => void,
+  app: (repo: string) => Pick<Target, "appId" | "installationId">, run: Run): Promise<string> {
   const preflight = input.action === "preflight";
   let blocker: Missing = "caller";
   let attempted = false;
@@ -98,6 +104,80 @@ export async function withIssuer(publisher: Publisher, ctx: AgentToolContext, in
       !ctx.signal.aborted && !publisher.lifetime.aborted);
     requireProof(workspaceId);
     live();
+    // Reviewed inputs describe the exact Git objects, never permissions. A
+    // configured host remains authoritative, including its refusals.
+    const receipts = publisher.reviewed;
+    if (input.reviewed) {
+      blocker = "operation_held";
+      requireProof(receipts && !publisher.issuer && input.action === "publish" && !input.operation);
+      const pins = input.reviewed;
+      let operation: string | undefined;
+      let phase = "policy";
+      try {
+        const issuedAt = publisher.now();
+        const target = targetSchema.parse({...pins, origin: "https://github.com", agentId, workspaceId, ...app(pins.repo),
+          issuedAt, expiresAt: issuedAt + 30 * 60_000});
+        operation = operationId(target);
+        const authorize = guard(target, true);
+        authorize();
+        phase = "workspace";
+        const [workspace, caller] = await Promise.all([
+          ctx.paseo.workspaces.ref(workspaceId).refresh(),
+          ctx.paseo.agents.ref(agentId).refresh(),
+        ]);
+        live();
+        authorize();
+        requireProof(workspace && workspace.id === workspaceId && !workspace.archivingAt &&
+          caller && caller.agent.id === agentId && caller.agent.workspaceId === workspaceId &&
+          !caller.agent.archivedAt && caller.agent.cwd === ctx.agent.cwd);
+        phase = "source";
+        // Reject malformed or mismatched objects before spending a destination.
+        const bytes = receipts.exportBytes(workspace.workspaceDirectory, target);
+        const prepared = verifySource(target, bytes);
+        authorize();
+        live();
+        phase = "reservation";
+        attempted = true;
+        const record = receipts.reserve(target, bytes);
+        const result = await run(operation, true, () => record, target, fetch => (url, init) => {
+          authorize();
+          live();
+          return fetch(url, init);
+        }, prepared);
+        phase = "settlement";
+        requireProof(result.operation === operation && result.head === target.head && result.tree === target.tree &&
+          result.outcome === "verified" && result.last === "verified" && record.snapshot().last === "verified");
+        authorize();
+        live();
+        receipts.settle(operation, record.binding);
+        return JSON.stringify({...result, ...pins});
+      } catch (error) {
+        if (error instanceof ProtocolFailure) throw error;
+        const failure = error instanceof ProxyError ? error : undefined;
+        const denial = failure?.denial;
+        throw new ProtocolFailure(failure?.kind ?? "invalid", JSON.stringify({
+          operation, phase, outcome: attempted ? "unknown" : "stopped",
+          reason: failure?.kind ?? "invalid-or-unavailable-evidence",
+          action: denial?.action, rule: denial ? denial.rule ?? "default policy" : undefined,
+          instruction: "Stop. Do not retry. Preserve the receipt.",
+        }));
+      }
+    }
+    if (input.operation && receipts && receipts.has(input.operation)) {
+      blocker = "operation_held";
+      requireProof(input.action === "status");
+      const record = receipts.inspect(input.operation);
+      const a = record.approval;
+      requireProof(a.agentId === agentId && a.workspaceId === workspaceId);
+      const authorize = guard(a, false);
+      const snapshot = record.snapshot();
+      const verified = snapshot.last === "verified" && receipts.settled(input.operation, record.binding);
+      authorize();
+      live();
+      return JSON.stringify({operation:input.operation, repo:a.repo, repositoryId:a.repositoryId, topic:a.topic, head:a.head, tree:a.tree,
+        base:a.base, parent:a.parent, bytes:a.bytes, sha256:a.sha256, ...snapshot,
+        outcome:verified ? "verified" : "unknown"});
+    }
     if (!publisher.issuer) {
       blocker = "issuer_unbound";
       throw Error();
@@ -159,7 +239,7 @@ export async function withIssuer(publisher: Publisher, ctx: AgentToolContext, in
     try {
       current();
       requireProof(typeof lease.send === "function" && typeof lease.finish === "function" && state().spent === 1);
-      const result = await run(lease.store, a, handoff(lease, current));
+      const result = await run(operation, action === "publish", () => lease.store.open(operation), a, handoff(lease, current));
       current();
       requireProof(result.operation === operation && result.head === a.head && result.tree === a.tree &&
         native.snapshot().last === result.last);

@@ -1,8 +1,8 @@
-import { closeSync, constants as F, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync,
+import { mkdirSync, closeSync, constants as F, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync,
   realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { approvalSchema, decode, digest, operationId, requireProof, type Approval } from "./publication-source";
+import { approvalSchema, decode, digest, operationId, requireProof, targetSchema, type Target, type Approval } from "./publication-source";
 
 export const stages = ["claim", "tree-intent", "tree", "commit-intent", "commit", "ref-intent", "ref", "verified"] as const;
 export type Stage = typeof stages[number];
@@ -19,9 +19,9 @@ const stopped = z.strictObject({
 });
 export type Stop = Omit<z.infer<typeof stopped>, "binding"|"previous">;
 
-export interface Publication {
+export interface Publication<T extends Target = Approval> {
   readonly binding: string;
-  approval: Approval;
+  approval: T;
   source(): Buffer;
 
   history(): Stage[];
@@ -37,7 +37,7 @@ export interface PublicationStore {
 }
 
 /** Never follow a caller-supplied path. Refuse devices, shared links and oversized reads. */
-function read(file: string, limit: number, owner?: number) {
+function read(file: string, limit: number, owner?: number, privateFile = false) {
   const before = lstatSync(file);
   requireProof(before.isFile() && before.size > 0 && before.size <= limit);
   const fd = openSync(file, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK);
@@ -45,6 +45,7 @@ function read(file: string, limit: number, owner?: number) {
     const s = fstatSync(fd);
     requireProof(s.ino === before.ino && s.dev === before.dev && s.isFile() && s.nlink === 1 && s.size > 0 && s.size <= limit);
     if (owner !== undefined) requireProof(s.uid === owner && !(s.mode & 0o022));
+    if (privateFile) requireProof((s.mode & 0o077) === 0);
     const data = Buffer.alloc(s.size + 1);
     let used = 0;
     while (used < data.length) {
@@ -105,6 +106,14 @@ export function publicationStore(roots: Locations, now: () => number, operatorUi
     requireProof(operationId(approval) === operation);
     const binding = digest(raw);
     const current = () => requireProof(digest(check()) === binding);
+    return journal(operation, approval, binding, stores, now, operator, inspection, current,
+      () => read(path.join(dir, "source.json"), approval.bytes));
+  }};
+}
+
+function journal<T extends Target>(operation: string, approval: T, binding: string, stores: string[],
+    now: () => number, operator: number, inspection: boolean, current: () => void, loadSource: () => Buffer): Publication<T> {
+    const uid = process.getuid!();
     const expectedId = (s: Stage) => s === "claim" ? operation : s.startsWith("tree") ? approval.tree : approval.head;
     function inspect(store: string): Event[] {
       const names = readdirSync(store);
@@ -194,7 +203,7 @@ export function publicationStore(roots: Locations, now: () => number, operatorUi
       },
       source() {
         requireProof(!inspection);
-        return read(path.join(dir, "source.json"), approval.bytes);
+        return loadSource();
       },
       history: () => history().map(row => row.stage),
       consume() {
@@ -213,5 +222,93 @@ export function publicationStore(roots: Locations, now: () => number, operatorUi
         put(stage, rows.at(-1));
       },
     };
-  }};
+}
+
+// One permanent directory per numeric repository and topic, shared across
+// callers and restarts. A partial mkdir/write sequence is a spent reservation.
+export function reviewedStore(root: string, legacy: Locations, now: () => number) {
+  // A readable marker can survive a failed sync or close. Only this runtime
+  // knows which settlements returned successfully. Never rebuild it from disk.
+  const acknowledged = new Map<string, string>();
+  function directory(id: string) {
+    requireProof(process.platform === "linux" && /^[a-f0-9]{64}$/.test(id));
+    return path.join(root, id);
+  }
+  function own(dir: string) {
+    const stat = lstatSync(dir);
+    requireProof(stat.isDirectory() && stat.uid === process.getuid!() &&
+      (stat.mode & 0o777) === 0o700 && realpathSync(dir) === dir);
+  }
+  function exclusive(file: string, value: string) {
+    const fd = openSync(file, F.O_WRONLY | F.O_CREAT | F.O_EXCL | F.O_NOFOLLOW, 0o600);
+    try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
+  }
+  function noLegacy(id: string) {
+    for (const base of Object.values(legacy))
+      requireProof(!lstatSync(path.join(base, id), {throwIfNoEntry:false}));
+  }
+  function open(id: string, source?: Buffer) {
+    const dir = directory(id);
+    const uid = process.getuid!();
+    const stores = ["ledger", "journal"].map(name => path.join(dir, name));
+    function descriptor() {
+      own(root);
+      own(dir);
+      stores.forEach(own);
+      return read(path.join(dir, "target.json"), 4096, uid, true);
+    }
+    const raw = descriptor();
+    const target = targetSchema.parse(JSON.parse(decode(raw)));
+    const binding = digest(raw);
+    requireProof(operationId(target) === id && digest(JSON.stringify(target)) === binding);
+    return journal(id, target, binding, stores, now, uid, !source, () => {
+      if (source) noLegacy(id);
+      requireProof(digest(descriptor()) === binding);
+    }, () => { requireProof(source); return source; });
+  }
+  return {
+    exportBytes(workspace: string, target: Target) {
+      // Only a server-resolved workspace root and a validated digest. No input path.
+      requireProof(process.platform === "linux" && process.getuid!() !== 0 &&
+        path.isAbsolute(workspace) && realpathSync(workspace) === workspace && /^[0-9a-f]{64}$/.test(target.sha256));
+      const file = path.join(workspace, ".reviewed-" + target.sha256 + ".json");
+      return read(file, target.bytes, process.getuid!(), true);
+    },
+    has(id: string) { return !!lstatSync(directory(id), {throwIfNoEntry:false}); },
+    inspect(id: string) { return open(id); },
+    // The last remote observation alone never promotes a lost settlement.
+    settle(id: string, binding: string) {
+      const dir = directory(id);
+      own(dir);
+      exclusive(path.join(dir, "settled"), binding);
+      persistDirectory(dir);
+      acknowledged.set(id, binding);
+    },
+    settled(id: string, binding: string) {
+      if (acknowledged.get(id) !== binding) return false;
+      const file = path.join(directory(id), "settled");
+      if (!lstatSync(file, {throwIfNoEntry:false})) return false;
+      return decode(read(file, 64, process.getuid!(), true)) === binding;
+    },
+    reserve(target: Target, source: Buffer) {
+      const id = operationId(target);
+      const dir = directory(id);
+      noLegacy(id);
+      mkdirSync(root, {recursive:true, mode:0o700});
+      own(root);
+      persistDirectory(path.dirname(root));
+      mkdirSync(dir, {mode:0o700});
+      persistDirectory(root);
+      const data = JSON.stringify(target);
+      exclusive(path.join(dir,"target.json"), data);
+      for (const name of ["ledger","journal"]) {
+        const store = path.join(dir,name);
+        mkdirSync(store, {mode:0o700});
+        exclusive(path.join(store,"ready"), digest(data));
+        persistDirectory(store);
+      }
+      persistDirectory(dir);
+      return open(id, source);
+    },
+  };
 }

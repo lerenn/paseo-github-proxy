@@ -129,7 +129,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | --- | --- | --- |
 | `github_pr_evidence` | Optional host integration only. Verifies a host-assigned PR step with fresh GitHub App reads. The default plugin does not offer this tool. |
 | `github_policy` | What you may do on a repo (every action allowed or denied, with the reason) and the active rate-limit state. | — |
-| `github_repo_info` | Repository details, raw permissions and permission evidence. Optional readme and languages. | `read` |
+| `github_repo_info` | Numeric repository ID, details, raw permissions and permission evidence. Optional readme and languages. | `read` |
 | `github_list_branches` | List branches. | `read` |
 | `github_delete_branch` | Delete a branch. | `delete_branch` |
 | `github_list_prs` | List pull requests. | `read` |
@@ -147,7 +147,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_update_issue` | Edit, close or reopen an issue or PR; set, add or remove labels and assignees; lock or unlock. | `update_pr` |
 | `github_checks` | Check runs and commit status of a ref or pull request. | `read` |
 | `github_commits` | List commits, get one (files or raw diff), compare two refs. | `read` |
-| `github_publish_commit` | Local dependency preflight or [reviewed publication](docs/reviewed-publication.md) to one absent topic. Requires a protected issuer. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication |
+| `github_publish_commit` | [Publish a reviewed commit](docs/reviewed-publication.md) from a private workspace export once to an absent topic under caller and repository policy. Status reads the receipt. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication |
 | `github_contents` | Read a file or directory, list the tree; write or delete a file (a commit); create a branch. | read, write_file or create_branch, by operation |
 | `github_search` | Search issues, PRs, code, repos or commits. Needs a repo, org or user scope. | `read` |
 | `github_releases` | List, get, create, edit, delete releases; delete an asset. | read or manage_release, by operation |
