@@ -1,7 +1,40 @@
 /** Merge queue and auto-merge state of a pull request, read through GraphQL and reduced to a compact shape. */
 
+import { z } from "zod";
+import type { ProxyResponse } from "./proxy";
+
 export const PR_STATE_QUERY =
-  "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id number state isDraft merged mergedAt baseRefName isInMergeQueue mergeStateStatus mergeable reviewDecision autoMergeRequest { mergeMethod enabledBy { login } } mergeQueueEntry { state position estimatedTimeToMerge } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } } } } }";
+  "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { databaseId nameWithOwner pullRequest(number: $number) { id number headRepository { databaseId } headRefName headRefOid baseRefOid state isDraft merged mergedAt baseRefName isInMergeQueue mergeStateStatus mergeable reviewDecision autoMergeRequest { mergeMethod enabledBy { login } } mergeQueueEntry { state position estimatedTimeToMerge } commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 50) { nodes { __typename ... on CheckRun { name conclusion } ... on StatusContext { context state } } } } } } } } } }";
+
+const oid = z.string().regex(/^[0-9a-f]{40}$/);
+const unqueued = z.strictObject({
+  data: z.object({repository: z.object({
+    databaseId: z.number().int().positive(), nameWithOwner: z.string(),
+    pullRequest: z.object({
+      number: z.number().int().positive(), state: z.literal("OPEN"), merged: z.literal(false),
+      isDraft: z.literal(false), autoMergeRequest: z.null(),
+      headRepository: z.object({databaseId: z.number().int().positive()}),
+      headRefName: z.string().min(1), headRefOid: oid, baseRefName: z.string().min(1), baseRefOid: oid,
+      isInMergeQueue: z.literal(false), mergeQueueEntry: z.null(),
+    }),
+  })}),
+  extensions: z.unknown().optional(),
+});
+
+/** Missing fields, partial GraphQL responses and cached negatives prove nothing. */
+export function confirmsUnqueued(response: ProxyResponse, expected: {
+  repo: string; repositoryId: number; pr: number; topic: string; head: string; base: string; baseSha: string;
+}) {
+  if (response.status !== 200 || response.served !== "upstream" || response.link) return false;
+  const parsed = unqueued.safeParse(response.data);
+  if (!parsed.success) return false;
+  const repo = parsed.data.data.repository;
+  const pull = repo.pullRequest;
+  return repo.nameWithOwner.toLowerCase() === expected.repo.toLowerCase() &&
+    repo.databaseId === expected.repositoryId && pull.headRepository.databaseId === expected.repositoryId &&
+    pull.number === expected.pr && pull.headRefName === expected.topic && pull.headRefOid === expected.head &&
+    pull.baseRefName === expected.base && pull.baseRefOid === expected.baseSha;
+}
 
 export const REQUIRES_QUEUE_QUERY =
   "query($owner: String!, $name: String!, $branch: String!) { repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } } }";

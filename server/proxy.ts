@@ -185,7 +185,8 @@ export class GithubProxy {
    * `actions` (and `owner` when there is no repo) are for curated tools, whose document is fixed in code: they state what
    * the call does, and the document is not parsed for scoping. Only `github_api` is classified from the document.
    */
-  async graphql(ctx: ProxyContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string }): Promise<ProxyResponse> {
+  async graphql(ctx: ProxyContext, input: { query: string; variables?: Record<string, unknown>; repo?: string; actions?: Action[]; owner?: string; fresh?: boolean; publication?: PublicationFence }): Promise<ProxyResponse> {
+    input.publication?.check();
     if (ctx.kind === "client") throw new ProxyError("denied", "GraphQL unavailable to this client");
     let classified: ReturnType<typeof classifyGraphql>;
     try {
@@ -205,7 +206,8 @@ export class GithubProxy {
       return this.refuse(ctx, classified, "Denied: GraphQL subscriptions are not supported.");
     }
     const body = JSON.stringify({ query: input.query, ...(input.variables ? { variables: input.variables } : {}) });
-    return this.run(ctx, { method: "POST", url: `${this.base}/graphql`, body, classified, resource: "graphql", cacheable: classified.info.operation === "query", owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
+    return this.run(ctx, { method: "POST", url: `${this.base}/graphql`, body, classified, resource: "graphql",
+      publication: input.publication, cacheable: !input.fresh && !input.publication && classified.info.operation === "query", owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
   }
 
   /** Never accept a caller-selected App for a reviewed export. */

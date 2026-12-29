@@ -1,6 +1,6 @@
 import { prepareRegistry, type NamedRegistry } from "./named-tools";
 import { publicationTool } from "./publication";
-import { PR_STATE_QUERY, mergeStatus } from "./mergequeue";
+import { PR_STATE_QUERY, confirmsUnqueued, mergeStatus } from "./mergequeue";
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ACTIONS, ACTION_INFO } from "../shared/actions";
@@ -111,18 +111,30 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
         const main = await get(c, base);
         const out: Record<string, unknown> = { ...pr(main.data as any), body: (main.data as any).body, additions: (main.data as any).additions, deletions: (main.data as any).deletions, changed_files: (main.data as any).changed_files, head_sha: (main.data as any).head?.sha };
         const m = main.data as any;
+        // Preserve the actual source repository for fork checks, even when
+        // the branch name and SHA happen to match a local branch.
+        out.head_repository_id = m.head?.repo?.id;
+        out.base_repository_id = m.base?.repo?.id;
+        out.base_sha = m.base?.sha;
         out.merged = !!m.merged_at || !!m.merged;
         if (m.merged_at) out.merged_at = m.merged_at;
         out.auto_merge = { enabled: !!m.auto_merge, method: m.auto_merge?.merge_method ?? null, ...(m.auto_merge?.enabled_by?.login ? { enabled_by: m.auto_merge.enabled_by.login } : {}) };
         if (!out.merged && m.state === "open") {
           const [owner, name] = target.split("/") as [string, string];
+          out.merge_queue = {state: "UNKNOWN"};
           try {
-            const g = await kit.gql(c, PR_STATE_QUERY, { owner, name, number }, { actions: ["read"], repo: target });
+            const g = await proxy.graphql(c.ctx, {query: PR_STATE_QUERY, variables: {owner, name, number},
+              actions: ["read"], repo: target, fresh: true});
             const status = mergeStatus((g.data as any)?.data?.repository?.pullRequest);
             if (status.merge_queue) out.merge_queue = status.merge_queue;
+            else if (main.served !== "stale" && m.number === number && m.auto_merge === null &&
+                m.head?.repo?.id === m.base?.repo?.id && confirmsUnqueued(g, {
+                  repo: target, repositoryId: m.base?.repo?.id, pr: number,
+                  topic: m.head?.ref, head: m.head?.sha, base: m.base?.ref, baseSha: m.base?.sha,
+                })) out.merge_queue = {state: "NOT_QUEUED", served: g.served};
             if (status.auto_merge.enabled) out.auto_merge = status.auto_merge;
           } catch {
-            /* the queue state is a bonus: the pull request itself was read */
+            /* Keep UNKNOWN. A REST response alone cannot establish queue absence. */
           }
         }
         if (include?.includes("files")) out.files = ((await get(c, `${base}/files`, { per_page: 100 })).data as any[]).map((f) => ({ filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions, patch: f.patch?.slice(0, 4000) }));

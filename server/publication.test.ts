@@ -9,9 +9,10 @@ import { ActivityLog } from "./activity";
 import { AppExchangeError, AuthError, type FetchFn, type TokenSource } from "./auth";
 import { ResponseCache } from "./cache";
 import { GithubProxy } from "./proxy";
+import { PR_STATE_QUERY } from "./mergequeue";
 import { approvalSchema, digest, operationId, verifySource, type Approval } from "./publication-source";
 import type { PublicationHost, PublicationIssuer, PublicationLease } from "./publication-host";
-import { publicationStore, stages } from "./publication-store";
+import { publicationStore, reviewedStore, stages } from "./publication-store";
 import { RateLimitTracker } from "./ratelimit";
 import { buildTools } from "./tools";
 
@@ -71,6 +72,7 @@ function setup(length = 0, file = "note.txt") {
   const cfg: Config = {...defaultConfig(),activeSource:"app",fallbackOnRateLimit:false,allowedOwners:["example"],policy:presetPolicy("full")};
   const app: AppEntry = {id:"test",label:"test",organization:"example",owners:[],appId:"11",installationId:"12",default:false};
   const state = {
+    beforeAdvance:()=>{}, mutation:undefined as unknown,
     onScan:(_s:string)=>{}, now:epoch, active:true, agentId:"caller", workspaceId:"workspace", topic:"", base:parent, rules:[] as unknown[],
     afterToken:() => {}, afterResponse:(_path:string) => {}, intercept:(_path:string,_status:number,_body:unknown) => {},
     status:0, link:"", sent:[] as string[], posts:[] as string[], tokens:0, redirects:[] as (string|undefined)[],
@@ -83,15 +85,39 @@ function setup(length = 0, file = "note.txt") {
   const gh = {id:"gh" as const,configured:()=>{throw Error("unexpected fallback");},token:async()=>"",invalidate:()=>{}};
   // This inert transport uses local Git as an independent object oracle. No URL is opened.
   const fetch: FetchFn = async(url,init)=>{
-    const endpoint = new URL(url).pathname.slice("/repos/example/project".length);
+    const path = new URL(url).pathname;
+    const body = init.body && JSON.parse(init.body);
+    const queueRead = path === "/graphql" && body?.query === PR_STATE_QUERY;
+    const endpoint = queueRead ? "/queue" : path === "/graphql" ? path : path.slice("/repos/example/project".length);
     state.sent.push(endpoint);
     state.redirects.push(init.redirect);
-    const body = init.body && JSON.parse(init.body);
     const branch = (name:string, sha:string) => ({ref:"refs/heads/"+name,object:{type:"commit",sha}});
     const commit = (sha:string) => ({sha,tree:{sha:tree},parents:[{sha:parent}]});
     let data:unknown;
-    if (init.method === "POST") state.posts.push(endpoint);
-    if (!endpoint) data={id:101,full_name:"example/project",default_branch:"main",archived:false,disabled:false};
+    if (init.method === "POST" && !queueRead) state.posts.push(endpoint);
+    const repo={id:101,full_name:"example/project",node_id:"project-node"};
+    if (!endpoint) data={...repo,default_branch:"main",archived:false,disabled:false};
+    else if (endpoint==="/pulls/7") data={number:7,state:"open",merged:false,draft:false,auto_merge:null,
+      head:{repo,ref:approval.topic,sha:state.topic},base:{repo,ref:"main",sha:state.base}};
+    else if (endpoint==="/branches/"+approval.topic) data={name:approval.topic,protected:false,commit:{sha:state.topic}};
+    else if (queueRead) {
+      expect(body.variables).toEqual({owner:"example",name:"project",number:7});
+      data={data:{repository:{databaseId:101,nameWithOwner:repo.full_name,pullRequest:{
+        number:7,state:"OPEN",merged:false,isDraft:false,autoMergeRequest:null,
+        headRepository:{databaseId:101},headRefName:approval.topic,headRefOid:state.topic,
+        baseRefName:"main",baseRefOid:state.base,isInMergeQueue:false,mergeQueueEntry:null,
+      }}}};
+    }
+    else if (endpoint==="/graphql") {
+      state.mutation=body;
+      state.beforeAdvance();
+      const {clientMutationId,refUpdates:[change]}=body.variables.input;
+      if (!state.topic || change.beforeOid!==state.topic) data={errors:[{message:"stale"}]};
+      else {
+        state.topic=change.afterOid;
+        data={data:{updateRefs:{clientMutationId}}};
+      }
+    }
     else if (endpoint.startsWith("/rules/")) data=state.rules;
     else if (endpoint.startsWith("/git/matching-refs/")) data=state.topic?[branch(approval.topic,state.topic)]:[];
     else if (endpoint==="/git/ref/heads/main") data=branch("main",state.base);
@@ -109,7 +135,7 @@ function setup(length = 0, file = "note.txt") {
     } else if (endpoint==="/git/ref/heads/"+approval.topic) data=branch(approval.topic,state.topic);
     else if (endpoint==="/git/commits/"+head) data=commit(head);
     else throw Error("unexpected endpoint");
-    const status=body?201:200;
+    const status=body && path!=="/graphql"?201:200;
     state.intercept(endpoint,status,data);
     return {status:state.status||status,headers:{get:n=>n==="link"?state.link||null:null},text:async()=>{
       state.afterResponse(endpoint);
@@ -180,8 +206,147 @@ function setup(length = 0, file = "note.txt") {
       return {error:!!result.isError,...JSON.parse(result.text!)};
     };
   }
-  return {state, paths, approval, source, roots,id, cfg, host, row, app, issue, signal, life, auth, apps, restart, run:restart(), activity};
+  function standalone() {
+    const now=()=>state.now;
+    const legacy={approvals:join(d,"a"),ledger:join(d,"l"),journal:join(d,"j")};
+    const publisher={store:publicationStore(legacy,now),reviewed:reviewedStore(join(d,"reviewed"),legacy,now),
+      lifetime:life.signal,now};
+    const proxy=new GithubProxy({config:()=>cfg,apps,gh,fetch,cache:new ResponseCache(null),tracker:new RateLimitTracker(),activity});
+    const tool=buildTools({proxy,softRule:true,publisher}).find(t=>t.name==="github_publish_commit")!;
+    const agent={id:state.agentId,workspaceId:state.workspaceId,cwd:d};
+    const paseo={
+      workspaces:{ref:()=>({refresh:async()=>({id:agent.workspaceId,workspaceDirectory:d})})},
+      agents:{ref:()=>({refresh:async()=>({agent})})},
+    };
+    return async (args:object)=>{
+      const result=await tool.execute(tool.input.parse(args),{agent,paseo,signal:signal.signal} as never);
+      return {error:!!result.isError,...JSON.parse(result.text!)};
+    };
+  }
+  return {state, paths, approval, source, roots,id, cfg, host, row, app, issue, signal, life, auth, apps, restart, run:restart(), activity,
+    standalone,d};
 }
+
+function successor() {
+  const f=setup();
+  const {repo,repositoryId,topic,base,parent,tree,head,bytes,sha256}=f.approval;
+  f.state.base="b".repeat(40);
+  f.state.topic=parent;
+  writeFileSync(join(f.d,".reviewed-"+sha256+".json"),f.source,{mode:0o600});
+  const fastForward={pr:7,baseSha:f.state.base};
+  const pins={repo,repositoryId,topic,base,parent,tree,head,bytes,sha256};
+  const reviewed={...pins,fastForward};
+  return {...f, pins, reviewed, publish:{action:"publish",reviewed}, call:f.standalone()};
+}
+
+describe("reviewed PR fast-forward",()=>{
+  it("uses one exact non-force compare-and-swap and verifies the remote PR, ref and commit",async()=>{
+    const f=successor(), s=f.state;
+    const result=await f.call(f.publish);
+    expect(result).toMatchObject({...f.reviewed,outcome:"verified",error:false});
+    expect(s.posts).toEqual(["/git/trees","/git/commits","/graphql"]);
+    expect(s.mutation).toEqual({query:expect.stringMatching(/updateRefs\(input: \$input\)/),variables:{input:{
+      repositoryId:"project-node",clientMutationId:result.operation,refUpdates:[
+        {name:"refs/heads/feat/example",beforeOid:f.pins.parent,afterOid:f.pins.head,force:false},
+      ]}}});
+    expect(s.redirects.every(x=>x==="error")).toBe(true);
+    expect(s.sent.filter(p=>p==="/queue")).toHaveLength(4);
+    for(const write of s.posts) expect(s.sent[s.sent.indexOf(write)-1]).toBe("/queue");
+    expect(s.sent.slice(-5)).toEqual(["/pulls/7","/branches/feat/example","/git/ref/heads/feat/example","/git/commits/"+f.pins.head,"/queue"]);
+    const status={action:"status",operation:result.operation};
+    expect(await f.call(status)).toMatchObject({...f.reviewed,outcome:"verified"});
+    expect(await f.standalone()(status)).toMatchObject({outcome:"unknown"});
+    expect(result.operation).not.toBe(f.id);
+    expect((await f.standalone()(f.publish)).error).toBe(true);
+    expect(s.posts).toHaveLength(3);
+  });
+  it("leaves standalone creation separate and create-only",async()=>{
+    const f=successor();
+    f.state.topic="";
+    f.state.base=f.pins.parent;
+    expect(await f.call({action:"publish",reviewed:f.pins})).toMatchObject({operation:f.id,outcome:"verified"});
+    expect(f.state.posts).toEqual(["/git/trees","/git/commits","/git/refs"]);
+  });
+  it.each(["fork","closed","default","protected","rules","missing","stale","base","policy"])("refuses %s before object writes",async reason=>{
+    const f=successor(), s=f.state;
+    if(reason==="policy") f.cfg.policy.rules=[{id:"deny",effect:"deny",actions:["update_pr"],repos:[f.pins.repo],reason:"held"}];
+    if(reason==="rules") s.rules=[{}];
+    if(reason==="missing") s.topic="";
+    if(reason==="stale") s.topic="e".repeat(40);
+    if(reason==="base") s.base="c".repeat(40);
+    s.intercept=(path,_,data)=>{
+      if(path==="/pulls/7" && reason==="fork") (data as {head:{repo:{id:number}}}).head.repo.id=999;
+      if(path==="/pulls/7" && reason==="closed") Object.assign(data as object,{state:"closed"});
+      if(!path && reason==="default") Object.assign(data as object,{default_branch:f.pins.topic});
+      if(path.startsWith("/branches/") && reason==="protected") Object.assign(data as object,{protected:true});
+    };
+    expect((await f.call(f.publish)).error).toBe(true);
+    expect(s.posts).toEqual([]);
+    if(reason==="policy") expect(s.sent).toEqual([]);
+  });
+  it.each(["race","delete","partial","auth","lost","tree","pull"])("keeps a %s at the write or readback spent",async reason=>{
+    const f=successor(), s=f.state;
+    s.beforeAdvance=()=>{
+      if(reason==="race") s.topic="d".repeat(40);
+      if(reason==="delete") s.topic="";
+    };
+    s.intercept=(path,_,data)=>{
+      if(path==="/graphql") {
+        if(reason==="partial") Object.assign(data as object,{errors:[{}]});
+        if(reason==="auth") s.status=401;
+        if(reason==="lost") throw Error("lost response");
+      }
+      if(s.mutation && reason==="tree" && path.startsWith("/git/commits/")) Object.assign(data as object,{tree:{sha:"other"}});
+      if(s.mutation && reason==="pull" && path==="/pulls/7") Object.assign(data as object,{state:"closed"});
+    };
+    const result=await f.call(f.publish);
+    expect(result).toMatchObject({error:true,outcome:"unknown"});
+    if(reason==="race" || reason==="delete") expect(s.topic).toBe(reason==="race"?"d".repeat(40):"");
+    const count=s.sent.length;
+    expect(await f.standalone()({action:"status",operation:result.operation})).toMatchObject({outcome:"unknown"});
+    f.reviewed.fastForward.pr++;
+    expect((await f.standalone()(f.publish)).error).toBe(true);
+    expect(s.sent).toHaveLength(count);
+    expect(s.posts).toEqual(["/git/trees","/git/commits","/graphql"]);
+  });
+  it.each(["queued","entry","flag","missing","partial","failed","repo","fork","pr","branch","head","base","late","readback"])(
+    "holds an update on %s queue evidence and keeps the attempt spent",async reason=>{
+      const f=successor(), s=f.state;
+      let reads=0;
+      s.intercept=(path,_,data)=>{
+        if(path!=="/queue" || ++reads!==(reason==="readback"?4:reason==="late"?3:1)) return;
+        const repo=(data as any).data.repository, pull=repo.pullRequest;
+        switch(reason) {
+          case "entry": pull.mergeQueueEntry={state:"QUEUED"}; break;
+          case "flag": delete pull.isInMergeQueue; break;
+          case "missing": delete pull.mergeQueueEntry; break;
+          case "partial": Object.assign(data as object,{errors:[{}]}); break;
+          case "failed": s.status=403; break;
+          case "repo": repo.nameWithOwner="other/project"; break;
+          case "fork": pull.headRepository.databaseId=102; break;
+          case "pr": pull.number++; break;
+          case "branch": pull.headRefName="feat/other"; break;
+          case "head": pull.headRefOid="c".repeat(40); break;
+          case "base": pull.baseRefOid="c".repeat(40); break;
+          default: pull.isInMergeQueue=true;
+        }
+      };
+      const result=await f.call(f.publish);
+      expect(result).toMatchObject({error:true,phase:"queue",outcome:"unknown"});
+      expect(s.posts).toHaveLength(reason==="readback"?3:reason==="late"?2:0);
+      expect(s.topic).toBe(reason==="readback"?f.pins.head:f.pins.parent);
+      const n=s.sent.length;
+      expect((await f.standalone()(f.publish)).error).toBe(true);
+      expect(s.sent).toHaveLength(n);
+    });
+  it("rejects sentinel IDs and never keys retries on a new successor",()=>{
+    const f=successor();
+    const target={...f.approval,fastForward:f.reviewed.fastForward};
+    for (const key of ["head","parent"]) expect(()=>operationId({...target,[key]:"0".repeat(40)})).toThrow();
+    expect(operationId({...target,head:"e".repeat(40)})).toBe(operationId(target));
+    expect(operationId({...target,parent:target.head,head:"e".repeat(40)})).not.toBe(operationId(target));
+  });
+});
 
 describe("reviewed topic publication",()=>{
   it.each([0,222172,374853])("publishes exact Git identities with bounded arguments for %i bytes",async size=>{

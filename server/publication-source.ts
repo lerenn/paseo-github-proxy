@@ -30,6 +30,13 @@ export type Approval = z.infer<typeof approvalSchema>;
 // operator-issued descriptor. The caller cannot select its identity or App.
 export const targetSchema = approvalSchema.omit({
   version:true, custody:true, action:true, generation:true, expected:true,
+}).extend({
+  // Only standalone reviewed calls may update an existing PR. The verified
+  // commit's sole parent is the expected old topic head.
+  fastForward: z.strictObject({
+    pr: z.number().int().positive(),
+    baseSha: sha.regex(/^(?!0{40}$)/),
+  }).optional(),
 });
 export type Target = z.infer<typeof targetSchema>;
 export const reviewedSchema = targetSchema.omit({
@@ -39,8 +46,10 @@ export function operationId(a: Target) {
   parseRepo(a.repo);
   requireProof(a.repo === a.repo.toLowerCase() && !a.repo.toLowerCase().endsWith(".git") && a.base !== a.topic && a.head !== a.parent);
   requireProof(a.expiresAt > a.issuedAt && a.expiresAt - a.issuedAt <= 86_400_000);
-  // One namespace per repository/topic, independent of caller, revision and expiry.
-  return digest(JSON.stringify([a.origin, a.repositoryId, a.topic]));
+  // Keep the original creation key. All successors proposed for the same
+  // old ref compete for one slot, even across PR numbers, callers and restarts.
+  if (a.fastForward) requireProof(![a.head, a.parent].includes("0".repeat(40)));
+  return digest(JSON.stringify([a.origin, a.repositoryId, a.topic, ...(a.fastForward ? [a.parent] : [])]));
 }
 
 const payload = z.strictObject({

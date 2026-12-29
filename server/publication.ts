@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { confirmsUnqueued, PR_STATE_QUERY } from "./mergequeue";
 import type { Action } from "../shared/actions";
-import { ProxyError } from "./proxy";
+import { ProxyError, type PublicationFence } from "./proxy";
 import { digest, requireProof, verifySource } from "./publication-source";
 import { isDeepStrictEqual } from "node:util";
 import { withPublication, publicationInput, ProtocolFailure, type Publisher } from "./publication-host";
@@ -12,19 +13,34 @@ const commitSchema = z.object({
   sha: z.string(), tree: z.object({sha: z.string()}), parents: z.array(z.object({sha: z.string()})).length(1),
 });
 const repoSchema = z.object({
-  id: z.number().int(), full_name: z.string(), default_branch: z.string(), archived: z.literal(false), disabled: z.literal(false),
+  id: z.number().int(), node_id: z.string().min(1).optional(), full_name: z.string(), default_branch: z.string(), archived: z.literal(false), disabled: z.literal(false),
 });
+const side = z.object({
+  ref: z.string(), sha: z.string(), repo: z.object({id: z.number().int(), full_name: z.string()}),
+});
+const pullSchema = z.object({
+  number: z.number().int(), state: z.literal("open"), merged: z.literal(false),
+  draft: z.literal(false), auto_merge: z.null(), head: side, base: side,
+});
+const topicSchema = z.object({name: z.string(), protected: z.literal(false), commit: z.object({sha: z.string()})});
+const advance = `mutation AdvanceReviewedTopic($input: UpdateRefsInput!) {
+  updateRefs(input: $input) { clientMutationId }
+}`;
 const objectSchema = z.object({sha: z.string()});
 const read: Action[] = ["read", "generic_api_read"];
 const write: Action[] = [...read, "generic_api_write", "create_branch", "write_file"];
 
+const update: Action[] = [...write, "update_pr"];
+
 export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
   return tool("github_publish_commit",
-    "Publish a reviewed commit once to a new unprotected topic after required human approval, independent review and live QA. " +
+    "Publish once to a new topic or fast-forward an open same-repository PR on an unprotected topic. " +
+    "For an update include reviewed.fastForward {pr, baseSha}. Parent must be the current PR head. " +
+    "Require exact human approval, independent review and applicable fresh live QA. " +
     "For publish pass reviewed with the exact pins of the private workspace export. Never pass source, paths or an operation with reviewed. " +
     "Status reads the returned receipt by operation. Preflight and reconcile are legacy host checks. Stop on any failure. No retries.",
     publicationInput, (input, ctx, call) => withPublication(publisher, ctx, publicationInput.parse(input),
-      (a, writing) => proxy.publicationGuard(a, writing ? write : read), repo => proxy.publicationApp(repo),
+      (a, writing) => proxy.publicationGuard(a, writing ? (a.fastForward ? update : write) : read), repo => proxy.publicationApp(repo),
       async (operation, publishing, open, expected, fence, prepared) => {
       let phase = "admission";
       let delivery: Stop["delivery"] = "local";
@@ -36,7 +52,8 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         const caller = () => requireProof(!ctx.signal.aborted && !publisher.lifetime.aborted &&
           ctx.agent.id === a.agentId && ctx.agent.workspaceId === a.workspaceId);
         caller();
-        const actions = publishing ? write : read;
+        const ff = a.fastForward;
+        const actions = publishing ? (ff ? update : write) : read;
         const authorize = proxy.publicationGuard(a, actions);
         const initial = record.snapshot();
         let last = initial.last;
@@ -58,33 +75,58 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         check();
         const path = "/repos/" + a.repo;
         const ref = "refs/heads/" + a.topic;
-        async function send(name: string, suffix: string, body?: unknown, intent?: Stage) {
+        function dispatch(name: string, intent?: Stage): PublicationFence {
           phase = name;
           delivery = "before-dispatch";
           check();
-          const response = await proxy.rest(call.ctx, {
-            path: path + suffix, method: body ? "POST" : "GET", body, actions: body ? write : read,
-            publication: {send: fence, check, token(stage) { phase = stage ?? name; }, dispatch() {
-              if (intent) {
-                record.append(intent);
-                last = intent;
-              }
-              delivery = "dispatch-intent";
-            }},
-          });
+          return {send: fence, check, token(stage) { phase = stage ?? name; }, dispatch() {
+            if (intent) {
+              record.append(intent);
+              last = intent;
+            }
+            delivery = "dispatch-intent";
+          }};
+        }
+        function received(response: Awaited<ReturnType<typeof proxy.rest>>, status: number) {
           delivery = "response";
           check();
-          requireProof(response.status === (body ? 201 : 200) && !response.link &&
+          requireProof(response.status === status && !response.link &&
             response.source === "app" && response.served === "upstream");
           return response.data;
+        }
+        async function send(name: string, suffix: string, body?: unknown, intent?: Stage) {
+          return received(await proxy.rest(call.ctx, {
+            path: path + suffix, method: body ? "POST" : "GET", body, actions: body ? actions : read,
+            publication: dispatch(name, intent),
+          }), body ? 201 : 200);
         }
         async function repository() {
           const info = repoSchema.parse(await send("repository", ""));
           requireProof(info.id === a.repositoryId && info.full_name.toLowerCase() === a.repo && info.default_branch === a.base);
+          return info.node_id;
         }
         async function base() {
           const branch = refSchema.parse(await send("base", "/git/ref/heads/" + a.base));
-          requireProof(branch.ref === "refs/heads/" + a.base && branch.object.sha === a.parent);
+          requireProof(branch.ref === "refs/heads/" + a.base && branch.object.sha === (ff?.baseSha ?? a.parent));
+        }
+        async function existing(expectedHead: string) {
+          requireProof(ff);
+          const pull = pullSchema.parse(await send("pull", "/pulls/" + ff.pr));
+          requireProof(pull.number === ff.pr && pull.head.ref === a.topic && pull.head.sha === expectedHead &&
+            pull.base.ref === a.base && pull.base.sha === ff.baseSha &&
+            [pull.head, pull.base].every(s => s.repo.id === a.repositoryId && s.repo.full_name.toLowerCase() === a.repo));
+          const topic = topicSchema.parse(await send("branch", "/branches/" + a.topic));
+          requireProof(topic.name === a.topic && topic.commit.sha === expectedHead);
+        }
+        async function queue(head: string) {
+          requireProof(ff);
+          const [owner, name] = a.repo.split("/");
+          const response = await proxy.graphql(call.ctx, {
+            repo: a.repo, query: PR_STATE_QUERY, variables: {owner, name, number: ff.pr},
+            actions: read, publication: dispatch("queue"),
+          });
+          received(response, 200);
+          requireProof(confirmsUnqueued(response, {...a, ...ff, head}));
         }
         function exactRef(data: unknown) {
           const branch = refSchema.parse(data);
@@ -97,8 +139,10 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         async function evidence() {
           await repository();
           await base();
+          if (ff) await existing(a.head);
           exactRef(await send("read-ref", "/git/ref/heads/" + a.topic));
           exactCommit(await send("read-commit", "/git/commits/" + a.head));
+          if (ff) await queue(a.head);
           check();
         }
         if (!publishing) {
@@ -129,12 +173,19 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         last = "claim";
 
         async function eligible() {
-          await repository();
+          const node = await repository();
           const rules = await send("rules", "/rules/branches/" + a.topic);
           requireProof(Array.isArray(rules) && !rules.length);
-          const matching = await send("topic", "/git/matching-refs/heads/" + a.topic);
-          requireProof(Array.isArray(matching) && !matching.length);
+          if (ff) {
+            requireProof(node);
+            await existing(a.parent);
+          } else {
+            const matching = await send("topic", "/git/matching-refs/heads/" + a.topic);
+            requireProof(Array.isArray(matching) && !matching.length);
+          }
           await base();
+          if (ff) await queue(a.parent);
+          return node;
         }
         function accept(stage: Stage) {
           check();
@@ -148,8 +199,22 @@ export function publicationTool({tool, proxy}: Kit, publisher: Publisher) {
         await eligible();
         exactCommit(await send("commit", "/git/commits", source.commit, "commit-intent"));
         accept("commit");
-        await eligible();
-        exactRef(await send("ref", "/git/refs", {ref, sha: a.head}, "ref-intent"));
+        const repositoryId = await eligible();
+        if (ff) {
+          // GitHub checks the nonzero beforeOid atomically with installing
+          // afterOid. Neither a REST PATCH nor a newly generated commit suffices.
+          const input = {repositoryId, clientMutationId: operation,
+            refUpdates: [{name: ref, beforeOid: a.parent, afterOid: a.head, force: false}]};
+          const result = received(await proxy.graphql(call.ctx, {
+            repo: a.repo, query: advance, variables: {input}, actions,
+            publication: dispatch("advance", "ref-intent"),
+          }), 200);
+          // Reject partial GraphQL success, including errors with HTTP 200.
+          z.strictObject({data: z.object({updateRefs: z.object({clientMutationId: z.literal(operation)})}),
+            extensions: z.unknown().optional()}).parse(result);
+        } else {
+          exactRef(await send("ref", "/git/refs", {ref, sha: a.head}, "ref-intent"));
+        }
         accept("ref");
         await evidence();
         accept("verified");

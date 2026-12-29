@@ -49,7 +49,7 @@ export function prTools(kit: Kit): AgentToolDefinition[] {
           if (i.diff) return clipText(String((await get(c, url, undefined, "application/vnd.github.diff")).data ?? ""));
           const r = await get(c, url);
           const d = r.data as any;
-          return clip({ ...commit(d), stats: d.stats, parents: d.parents?.map((p: any) => p.sha), files: d.files?.map(file) }) + served(r);
+          return clip({ ...commit(d), tree_sha: d.commit?.tree?.sha, stats: d.stats, parents: d.parents?.map((p: any) => p.sha), files: d.files?.map(file) }) + served(r);
         }
         const range = `${encPath(need(i.base, "base", "compare"))}...${encPath(need(i.head, "head", "compare"))}`;
         if (i.diff) return clipText(String((await get(c, `/repos/${target}/compare/${range}`, undefined, "application/vnd.github.diff")).data ?? ""));

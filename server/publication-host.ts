@@ -175,7 +175,7 @@ export async function withPublication(publisher: Publisher, ctx: AgentToolContex
       authorize();
       live();
       return JSON.stringify({operation:input.operation, repo:a.repo, repositoryId:a.repositoryId, topic:a.topic, head:a.head, tree:a.tree,
-        base:a.base, parent:a.parent, bytes:a.bytes, sha256:a.sha256, ...snapshot,
+        base:a.base, parent:a.parent, bytes:a.bytes, sha256:a.sha256, ...(a.fastForward && {fastForward:a.fastForward}), ...snapshot,
         outcome:verified ? "verified" : "unknown"});
     }
     if (!publisher.issuer) {
