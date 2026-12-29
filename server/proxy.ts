@@ -208,6 +208,15 @@ export class GithubProxy {
     return this.run(ctx, { method: "POST", url: `${this.base}/graphql`, body, classified, resource: "graphql", cacheable: classified.info.operation === "query", owners: classified.owners, invalidates: classified.info.operation === "query" ? [] : [...(classified.repo ? [`/repos/${classified.repo}`] : []), "/graphql"] });
   }
 
+  /** Never accept a caller-selected App for a reviewed export. */
+  publicationApp(repo: string) {
+    const owner = parseRepo(repo).owner.toLowerCase();
+    const matches = this.deps.apps.list().filter(app => appOwners(app).includes(owner));
+    if (matches.length !== 1) throw new ProxyError("auth", "App binding unavailable");
+    const {appId, installationId} = matches[0];
+    return {appId, installationId};
+  }
+
   /** Pin both the explicit owner mapping and the actual token source for the entire operation. */
   publicationGuard(a: {repo: string; appId: string; installationId: string}, actions: Action[]) {
     const owner = parseRepo(a.repo).owner.toLowerCase();

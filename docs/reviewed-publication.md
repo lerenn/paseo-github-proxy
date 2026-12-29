@@ -2,15 +2,66 @@
 
 The optional Linux publisher creates one new topic from one reviewed commit. It never updates an existing ref. It has no merge, PR, tag, workflow, deployment, rule override or credential operations. A push can still expose objects publicly, trigger repository automation and consume quota. Review these effects before approval.
 
-## Operator requirements
+## Agent publication
+
+The standalone Linux entry supports an already authorized agent. It gets caller and workspace identity from Paseo and checks current repository policy. The workflow must enforce its own human decision, independent review and fresh isolated live QA for this exact revision and destination. The Proxy cannot authenticate a workflow decision from tool arguments. Never supply approval flags, credentials, caller or App IDs, source, paths or an operation ID to initiate a publication.
+
+### Prepare a private export
+
+From a trusted complete clone of the candidate repository, use the reviewed exporter from this plugin revision. During preparation, independent review and live QA use only `--summary` with the full commit ID. It computes the exact bytes in memory and emits only pins and a file count. Require a clean checkout, including untracked files. After human approval, the publication step alone creates the private export at the canonical workspace root.
+
+```sh
+node /path/to/plugin/scripts/export-commit.mjs FULL_SHA --summary
+# Only during the approved publication step
+node /path/to/plugin/scripts/export-commit.mjs FULL_SHA --workspace ABSOLUTE_WORKSPACE_ROOT
+```
+
+The exporter reads local Git objects with network protocols disabled. With `--workspace` it creates a new private `.reviewed-<sha256>.json` directly under the workspace root and reports only a summary on stderr. Without either option the existing export command writes private source to stdout. Do not use that mode for agent publication. Keep the export out of Git, logs and agent messages. The file contains parent metadata, base paths and changed contents.
+
+Compare the new summary with the approved pins before dispatch. If the root is the checkout, only the newly created file at the exact digest name may appear as untracked during handoff. Never ignore other changes or edit ignore rules. After verified delivery remove only this step’s unchanged export and confirm a clean checkout. Preserve evidence and stop on uncertainty.
+
+The agent and the non-root daemon must share that workspace and be able to read the same private file. The Proxy accepts an owner-only regular file owned by the service UID, with one link. It rejects symlinks, missing or changed bytes, and unsupported exports. If the approved exporter or shared workspace is unavailable, stop. Do not substitute inline source.
+
+Supported changes are additions and modifications of regular UTF-8 files, at most 64 files, 4 MiB total content, 8 MiB export, 25,000 base leaves, ASCII path components and one unsigned SHA-1 commit with ordinary author and committer headers. Deletions, gitlinks or symlink changes, workflow changes and other changes below `.github` are refused. Unsupported metadata or any normalization changing the returned SHA stops the operation.
+
+### Approve and publish
+
+Check the whole change and destination independently. Present each reviewed object to the human after live QA. The caller must match the exact decision, comment, scope and current assignment before sending each request. Require the separate human gates for PR creation and final heads where applicable.
+
+Call `github_publish_commit` once with `action` set to `publish` and the unchanged `reviewed` object. No separate publisher or issuer participates.
+
+| Field | Required value |
+|---|---|
+| `repo`, `repositoryId` | Lowercase owner/name and numeric `id` from `github_repo_info` |
+| `base`, `topic` | Current default branch and absent topic, both short names |
+| `parent`, `tree`, `head` | Full lowercase Git IDs of the base commit, reviewed tree and reviewed commit |
+| `bytes`, `sha256` | Exact UTF-8 byte length and lowercase SHA-256 of the private export |
+
+The Proxy requires a single explicit App owner mapping, active App authentication and rate-limit fallback off. It checks read, generic_api_read, generic_api_write, write_file and create_branch for the repository. It refreshes the caller and workspace, reconstructs the exact Git objects from one bounded read and checks policy and cancellation on dispatch. The 30-minute attempt limit cannot extend earlier expiry. The workflow must enforce any shorter authority and cancel on withdrawal. A human decision cannot grant repository permissions.
+
+### Receipts and stops
+
+The Proxy reserves the numeric repository and topic once under its private data directory in `reviewed-topics`. It refuses an existing reservation, including a partial one, or matching legacy operation state. Retain the directory across restarts and upgrades. A receipt records pins and stages without storing the export. The paired logs share a storage boundary. They detect partial writes but cannot prevent someone with control of the data directory from replacing the history. Use one durable store for all callers and protect it from modification.
+
+Only a verified result after live readback and durable settlement establishes success. Keep the returned `operation` as a receipt reference. The original caller in the same workspace may use `action: status` with that reference under current read policy. Status requires the matching marker and this runtime’s acknowledgement after successful file and directory sync and close. A restart loses that acknowledgement. Even a readable marker then yields unknown and the reservation remains spent. Status cannot cause a write or resolve ambiguity. Never retry a stopped request, delete a reservation, change transport or interpret a missing response as permission. A lost or split receipt requires investigation.
+
+### Live regression evidence
+
+Before rollout require independent review and fresh live QA on the exact candidate. With separate authority for every live action, retain the native gate comment and approved pins, observed policy decision and isolated caller identity. For a successful new topic compare the receipt with the actual base, exact head, tree and parent and the original caller’s read-only status. Inspect existing denial and interrupted-attempt evidence for no fallback, no subsequent writes and no promotion of an uncertain outcome. Confirm that an existing reservation cannot be reused without replaying it. Where evidence is unavailable, keep the affected check open. Never exercise a held operation.
+
+## Existing host deployments
+
+The remaining sections apply to the legacy operation contract only. A deployment with a bound host continues to require that host. Its refusals cannot fall back to agent publication. Preflight concerns only the legacy contract. Keep existing holds, receipts, pending decisions and withdrawal controls intact.
+
+### Operator requirements
 
 Keep publication off on an ordinary shared installation. The existing managed plugin needs a trusted loader, authenticated tool context and a non-root service boundary isolated from agents. Protect the code, dependencies, configuration, IPC, App and approval inputs. Use independent storage for the generation register and journal. Both require atomic unlink and exclusive file creation, file sync and directory sync. Never restore the register from a journal snapshot. The plugin cannot establish these properties with file modes, or detect both domains being rolled back together.
 
 No additional grant is implied. Require an explicit owner mapping to the selected GitHub App, rate-limit fallback off, read and generic API read permissions, and for publication also write_file, create_branch and generic_api_write. Review the exact changed files including paths and modes. The operator must independently verify author and committer metadata, scope, reviews, credentials policy, current protections, expected absence and automation. Keep the tool disabled if the installation can bypass branch protections or the host and caller cannot be trusted.
 
-## Protected host binding
+### Protected host binding
 
-The standalone entry leaves publication disabled, even with ready files. A trusted loader may supply `createProxy(owner, publicationHost)` on its existing runtime. The optional read owner is independent. The publication host is an in-process dependency. Never accept it from a tool argument, settings, a script or an environment variable.
+The standalone entry rejects legacy publication by operation ID, even with ready files. A trusted loader may supply `createProxy(owner, publicationHost)` on its existing runtime. The optional read owner is independent. The publication host is an in-process dependency. Never accept it from a tool argument, settings, a script or an environment variable.
 
 Call `github_publish_commit` with only `{"action":"preflight"}` to check local dependencies. It cannot contact GitHub, issue a decision, consume an operation or prove write access. A positive result covers dependency availability only. A refusal reports the first missing dependency and an operator action. Missing trusted caller, issuer, decision custody, review archive, durable storage or withdrawal protection keeps the operation on hold.
 
@@ -22,13 +73,7 @@ The loader implements the exported `PublicationHost`, `PublicationIssuer` and `P
 4. For each repository request, `send(url, request)` records intent and calls `request.dispatch()` synchronously once inside the current withdrawal fence. Return that exact response after accounting for the send. The callback fixes the destination, body, credential and redirect policy. It closes when the synchronous handoff ends. No network wait belongs inside the lock. Treat an unresolved send as outstanding.
 5. The Proxy calls `finish(answer)` once per acquired lease, including an undefined answer on failure. Verify the matching operation, head, tree, final journal and completed sends independently. Persist the outcome before returning. A missing or mismatched settlement, interrupted admission or uncertain send stays spent. Local status reports success only when both records agree. An observation requires a separate single-use permit, current authority and an active unexpired descriptor. It preserves the prior outcome.
 
-## Offline artifact
-
-In a trusted complete clone at its root, run `node scripts/export-commit.mjs FULL_SHA` with stdout redirected to a private file outside the checkout. The command uses local Git objects, reads no working tree files and writes the byte count and SHA-256 summary to stderr. Keep the export private. It contains parent metadata, base paths and changed contents. The exporter cannot approve anything. The operator independently generates or verifies this exact export against the reviewed commit. The server verifies the digest and reconstructs both Git trees before use.
-
-Supported changes are additions and modifications of regular UTF-8 files, at most 64 files, 4 MiB total content, 8 MiB export, 25,000 base leaves, ASCII path components and one unsigned SHA-1 commit with ordinary author and committer headers. Deletions, gitlinks or symlink changes, workflow changes and other changes below .github are refused. Unsupported metadata or any normalization changing the returned SHA stops the operation.
-
-## Operation
+### Legacy operation
 
 Use the strict schemas in server/publication-source.ts. The operation ID is lowercase SHA-256 over compact JSON of the array containing the literal origin https://github.com, numeric repository ID and short topic. The agent cannot choose a path, owner, body or branch in its tool call.
 

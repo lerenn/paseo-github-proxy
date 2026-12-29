@@ -1,7 +1,7 @@
 {
   "name": "paseo-github-proxy",
   "private": true,
-  "version": "0.16.0",
+  "version": "0.17.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -9,6 +9,7 @@
     "index.server.ts",
     "client/",
     "server/",
+    "scripts/export-commit.mjs",
     "shared/",
     "assets/",
     "!**/*.test.ts"

@@ -79,7 +79,7 @@ function configure<S extends ReadScope>(server: PluginServerContext, rt: ReturnT
   removers: (() => void)[], active: () => boolean, controller?: EvidenceController, owner?: ProxyOwner<S>, issuer?: PublicationHost) {
   const registry = createToolRegistry({
     proxy: rt.proxy, softRule: false, subscriptions: rt.subscriptions,
-    publisher: { issuer, store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now },
+    publisher: { issuer, reviewed: rt.reviewed, store: rt.publisher, lifetime: rt.lifetime.signal, now: Date.now },
     onContext: (p) => rt.capturePaseo(p),
   });
 

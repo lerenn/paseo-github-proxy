@@ -69,13 +69,13 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
 
     tool(
       "github_repo_info",
-      "Get repository information: description, default branch, visibility, topics, open issue count. Raw permissions and response provenance do not verify publisher access. include: readme (decoded, first 8000 characters) and languages (bytes per language).",
+      "Get repository information: numeric ID, description, default branch, visibility, topics, open issue count. Raw permissions and response provenance do not verify publisher access. include: readme (decoded, first 8000 characters) and languages (bytes per language).",
       z.object({ repo: repoField, include: z.array(z.enum(["readme", "languages"])).optional() }),
       async ({ repo, include }, _ctx, c) => {
         const target = await c.repo(repo);
         const r = await get(c, `/repos/${target}`);
         const d = r.data as Record<string, any>;
-        const out: Record<string, unknown> = { full_name: d.full_name, description: d.description, default_branch: d.default_branch, private: d.private, archived: d.archived, fork: d.fork, topics: d.topics, open_issues_count: d.open_issues_count, pushed_at: d.pushed_at, url: d.html_url, permissions: d.permissions, permission_evidence: permissionEvidence(r, d.permissions) };
+        const out: Record<string, unknown> = { id: d.id, full_name: d.full_name, description: d.description, default_branch: d.default_branch, private: d.private, archived: d.archived, fork: d.fork, topics: d.topics, open_issues_count: d.open_issues_count, pushed_at: d.pushed_at, url: d.html_url, permissions: d.permissions, permission_evidence: permissionEvidence(r, d.permissions) };
         if (include?.includes("languages")) out.languages = (await get(c, `/repos/${target}/languages`)).data;
         if (include?.includes("readme")) {
           const readme = (await get(c, `/repos/${target}/readme`)).data as Record<string, any>;
