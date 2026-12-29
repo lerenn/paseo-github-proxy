@@ -1,14 +1,14 @@
 # Publishing a reviewed commit
 
-The optional Linux publisher creates one new topic from one reviewed commit. It never updates an existing ref. It has no merge, PR, tag, workflow, deployment, rule override or credential operations. A push can still expose objects publicly, trigger repository automation and consume quota. Review these effects before approval.
+The optional Linux publisher creates a new topic or fast-forwards the existing unprotected topic of an open PR by one reviewed commit. It cannot merge, edit PR metadata, tag, deploy, override rules or change credentials. A push can still expose objects publicly, trigger repository automation and consume quota. Review these effects before approval.
 
 ## Agent publication
 
-The standalone Linux entry supports an already authorized agent. It gets caller and workspace identity from Paseo and checks current repository policy. The workflow must enforce its own human decision, independent review and fresh isolated live QA for this exact revision and destination. The Proxy cannot authenticate a workflow decision from tool arguments. Never supply approval flags, credentials, caller or App IDs, source, paths or an operation ID to initiate a publication.
+The standalone Linux entry supports an already authorized agent. It gets caller and workspace identity from Paseo and checks current repository policy. The workflow must enforce its own human decision, independent review and all applicable fresh isolated live QA for this exact revision and destination. Where policy excludes separate QA for verified plugin-only work, record it as inapplicable. Require full live QA for mixed or uncertain work and verify delivery live in all cases. The Proxy cannot authenticate a workflow decision from tool arguments. Never supply approval flags, credentials, caller or App IDs, source, paths or an operation ID to initiate a publication.
 
 ### Prepare a private export
 
-From a trusted complete clone of the candidate repository, use the reviewed exporter from this plugin revision. During preparation, independent review and live QA use only `--summary` with the full commit ID. It computes the exact bytes in memory and emits only pins and a file count. Require a clean checkout, including untracked files. After human approval, the publication step alone creates the private export at the canonical workspace root.
+From a trusted complete clone of the candidate repository, use the reviewed exporter from this plugin revision. During preparation, independent review and applicable live QA use only `--summary` with the full commit ID. It computes the exact bytes in memory and emits only pins and a file count. Require a clean checkout, including untracked files. After human approval, the publication step alone creates the private export at the canonical workspace root.
 
 ```sh
 node /path/to/plugin/scripts/export-commit.mjs FULL_SHA --summary
@@ -26,28 +26,35 @@ Supported changes are additions and modifications of regular UTF-8 files, at mos
 
 ### Approve and publish
 
-Check the whole change and destination independently. Present each reviewed object to the human after live QA. The caller must match the exact decision, comment, scope and current assignment before sending each request. Require the separate human gates for PR creation and final heads where applicable.
+Check the whole change and destination independently. Present each reviewed object to the human after applicable live QA. The caller must match the exact decision, comment, scope and current assignment before sending each request. Require the separate human gates for PR creation and final heads where applicable.
 
 Call `github_publish_commit` once with `action` set to `publish` and the unchanged `reviewed` object. No separate publisher or issuer participates.
 
 | Field | Required value |
 |---|---|
 | `repo`, `repositoryId` | Lowercase owner/name and numeric `id` from `github_repo_info` |
-| `base`, `topic` | Current default branch and absent topic, both short names |
-| `parent`, `tree`, `head` | Full lowercase Git IDs of the base commit, reviewed tree and reviewed commit |
+| `base`, `topic` | Current default branch and destination topic, both short names |
+| `parent`, `tree`, `head` | Full lowercase Git IDs of the sole parent, reviewed tree and reviewed commit |
 | `bytes`, `sha256` | Exact UTF-8 byte length and lowercase SHA-256 of the private export |
+| `fastForward` | Omit for creation. For an update include exactly `{"pr": 7, "baseSha": "<full default branch SHA>"}` with the actual number and base pin. |
 
-The Proxy requires a single explicit App owner mapping, active App authentication and rate-limit fallback off. It checks read, generic_api_read, generic_api_write, write_file and create_branch for the repository. It refreshes the caller and workspace, reconstructs the exact Git objects from one bounded read and checks policy and cancellation on dispatch. The 30-minute attempt limit cannot extend earlier expiry. The workflow must enforce any shorter authority and cancel on withdrawal. A human decision cannot grant repository permissions.
+For creation, the topic must be absent and `parent` must be the current default tip. For a fast-forward, `parent` must be the current PR head. Preserve the same PR, repository, topic and base. Confirm exclusive ownership, no queue or auto-merge, and permission to update before requesting a fresh decision for the exact old and new heads, PR and all export pins. Never create a replacement branch or PR. Use the same supported topic prefixes and export limits for both operations.
+
+Require an explicit upstream `NOT_QUEUED` result from `github_get_pr`. A missing or unknown queue state blocks the update. Before every update write and after successor readback, the publisher independently requires a fresh GraphQL response for the same repository, PR, topic, head and base, with queue membership false, no queue entry and no auto-merge request. Missing, conflicting or partial evidence stops the attempt. Queue state can change after observation.
+
+Before each update write, the Proxy rechecks the default base, topic rules and protection, open non-draft same-repository PR and old head. GitHub [updateRefs](https://docs.github.com/en/graphql/reference/git#updaterefs) compares the nonzero old SHA and installs the reviewed successor atomically with force disabled. Only the topic SHA comparison is atomic. PR state, protection and base can change between observations. Verify the saved PR and topic live after the write. Match both `github_get_pr` fields `head_repository_id` and `base_repository_id` to the approved numeric repository ID. Match `base_sha`, `head_sha` and the `github_commits` get result including `tree_sha` and the sole parent. Discard old-head checks, QA and approvals. Require fresh evidence and all applicable decisions on the saved revision. Stop on any discrepancy.
+
+The Proxy requires a single explicit App owner mapping, active App authentication and rate-limit fallback off. It checks read, generic_api_read, generic_api_write, write_file and create_branch for the repository. PR updates also require update_pr. It refreshes the caller and workspace, reconstructs the exact Git objects from one bounded read and checks policy and cancellation on dispatch. The 30-minute attempt limit cannot extend earlier expiry. The workflow must enforce any shorter authority and cancel on withdrawal. A human decision cannot grant repository permissions.
 
 ### Receipts and stops
 
-The Proxy reserves the numeric repository and topic once under its private data directory in `reviewed-topics`. It refuses an existing reservation, including a partial one, or matching legacy operation state. Retain the directory across restarts and upgrades. A receipt records pins and stages without storing the export. The paired logs share a storage boundary. They detect partial writes but cannot prevent someone with control of the data directory from replacing the history. Use one durable store for all callers and protect it from modification.
+The Proxy reserves the numeric repository and topic once for creation and once per expected old head for updates under its private data directory in `reviewed-topics`. Changing the caller, PR number or proposed successor cannot reopen the same old head. It refuses an existing reservation, including a partial one, or matching legacy operation state. Retain the directory across restarts and upgrades. A receipt records pins and stages without storing the export. The paired logs share a storage boundary. They detect partial writes but cannot prevent someone with control of the data directory from replacing the history. Use one durable store for all callers and protect it from modification.
 
 Only a verified result after live readback and durable settlement establishes success. Keep the returned `operation` as a receipt reference. The original caller in the same workspace may use `action: status` with that reference under current read policy. Status requires the matching marker and this runtime’s acknowledgement after successful file and directory sync and close. A restart loses that acknowledgement. Even a readable marker then yields unknown and the reservation remains spent. Status cannot cause a write or resolve ambiguity. Never retry a stopped request, delete a reservation, change transport or interpret a missing response as permission. A lost or split receipt requires investigation.
 
 ### Live regression evidence
 
-Before rollout require independent review and fresh live QA on the exact candidate. With separate authority for every live action, retain the native gate comment and approved pins, observed policy decision and isolated caller identity. For a successful new topic compare the receipt with the actual base, exact head, tree and parent and the original caller’s read-only status. Inspect existing denial and interrupted-attempt evidence for no fallback, no subsequent writes and no promotion of an uncertain outcome. Confirm that an existing reservation cannot be reused without replaying it. Where evidence is unavailable, keep the affected check open. Never exercise a held operation.
+Before rollout require independent review and applicable fresh live QA on the exact candidate. With separate authority for every live action, retain the native gate comment and approved pins, observed policy decision and isolated caller identity. For either route compare the receipt with the actual base, exact head, tree and parent and the original caller’s read-only status. Inspect existing denial and interrupted-attempt evidence for no fallback, no subsequent writes and no promotion of an uncertain outcome. Confirm that an existing reservation cannot be reused without replaying it. Where evidence is unavailable, keep the affected check open. Never exercise a held operation.
 
 ## Existing host deployments
 

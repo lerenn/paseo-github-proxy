@@ -224,7 +224,7 @@ function journal<T extends Target>(operation: string, approval: T, binding: stri
     };
 }
 
-// One permanent directory per numeric repository and topic, shared across
+// One permanent directory per creation or expected old head, shared across
 // callers and restarts. A partial mkdir/write sequence is a spent reservation.
 export function reviewedStore(root: string, legacy: Locations, now: () => number) {
   // A readable marker can survive a failed sync or close. Only this runtime
@@ -243,7 +243,9 @@ export function reviewedStore(root: string, legacy: Locations, now: () => number
     const fd = openSync(file, F.O_WRONLY | F.O_CREAT | F.O_EXCL | F.O_NOFOLLOW, 0o600);
     try { writeFileSync(fd, value); fsyncSync(fd); } finally { closeSync(fd); }
   }
-  function noLegacy(id: string) {
+  function noLegacy(target: Target) {
+    // Legacy descriptors always occupy the original topic namespace.
+    const id = operationId({...target, fastForward: undefined});
     for (const base of Object.values(legacy))
       requireProof(!lstatSync(path.join(base, id), {throwIfNoEntry:false}));
   }
@@ -262,7 +264,7 @@ export function reviewedStore(root: string, legacy: Locations, now: () => number
     const binding = digest(raw);
     requireProof(operationId(target) === id && digest(JSON.stringify(target)) === binding);
     return journal(id, target, binding, stores, now, uid, !source, () => {
-      if (source) noLegacy(id);
+      if (source) noLegacy(target);
       requireProof(digest(descriptor()) === binding);
     }, () => { requireProof(source); return source; });
   }
@@ -293,7 +295,7 @@ export function reviewedStore(root: string, legacy: Locations, now: () => number
     reserve(target: Target, source: Buffer) {
       const id = operationId(target);
       const dir = directory(id);
-      noLegacy(id);
+      noLegacy(target);
       mkdirSync(root, {recursive:true, mode:0o700});
       own(root);
       persistDirectory(path.dirname(root));

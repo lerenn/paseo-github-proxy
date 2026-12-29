@@ -89,6 +89,19 @@ describe("commits and contents", () => {
     expect((await t.run("github_commits", { operation: "compare", base: "a" })).text).toMatch(/needs head/);
   });
 
+  it("exposes both PR repository IDs, base SHA and the saved commit tree for exact review", async () => {
+    const t = make({}, [
+      {body: {number: 7, state: "open", base: {repo: {id: 42}, sha: "base"}, head: {repo: {id: 43}, sha: "head"}}},
+      {body: {data: {repository: {pullRequest: null}}}},
+      {body: {sha: "head", commit: {tree: {sha: "tree"}}, parents: [{sha: "parent"}]}},
+    ]);
+    const pull = await t.run("github_get_pr", {number: 7});
+    expect(JSON.parse(pull.text!)).toMatchObject({head_repository_id: 43, base_repository_id: 42,
+      head_sha: "head", base_sha: "base"});
+    const saved = await t.run("github_commits", {operation: "get", ref: "head"});
+    expect(JSON.parse(saved.text!)).toMatchObject({sha: "head", tree_sha: "tree", parents: ["parent"]});
+  });
+
   it("the diff and the JSON of one URL are cached apart", async () => {
     const t = make({}, [{ body: { number: 1, title: "T" } }, { text: "diff --git" }]);
     await t.run("github_get_pr", { number: 1 });
@@ -194,6 +207,20 @@ describe("issues and pull requests", () => {
     const r = JSON.parse(((await t.run("github_pr_manage", { operation: "disable_auto_merge", number: 3 }))).text!);
     expect(gqlBody(t.calls[1]!).query).toContain("disablePullRequestAutoMerge");
     expect(r).toMatchObject({ queued: false, auto_merge: { enabled: false } });
+  });
+
+  it("only reports an explicit unqueued result for fresh matching PR state", async () => {
+    const head="a".repeat(40), base="b".repeat(40), repo={id:42};
+    const rest={number:7,state:"open",auto_merge:null,head:{repo,ref:"feat/x",sha:head},base:{repo,ref:"main",sha:base}};
+    const pull={number:7,state:"OPEN",merged:false,isDraft:false,autoMergeRequest:null,headRepository:{databaseId:42},
+      headRefName:"feat/x",headRefOid:head,baseRefName:"main",baseRefOid:base,isInMergeQueue:false,mergeQueueEntry:null};
+    const body={data:{repository:{databaseId:42,nameWithOwner:"acme/web",pullRequest:pull}}};
+    const t=make({cacheTtlSeconds:60},[{body:rest},{body},{body:{...body,errors:[{}]}},{status:403}]);
+    const read=async()=>JSON.parse((await t.run("github_get_pr",{number:7})).text!).merge_queue;
+    expect(await read()).toEqual({state:"NOT_QUEUED",served:"upstream"});
+    expect(await read()).toEqual({state:"UNKNOWN"});
+    expect(await read()).toEqual({state:"UNKNOWN"});
+    expect(t.calls.filter(c=>c.url.endsWith("/graphql"))).toHaveLength(3);
   });
 
   it("github_get_pr reports merged, auto_merge and merge_queue", async () => {
