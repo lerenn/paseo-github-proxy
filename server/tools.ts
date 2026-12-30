@@ -74,9 +74,9 @@ function matchingLinks(row: Record<string, any>, api: string, html: string) {
     matchesUrl(row.html_url, html) && matchesUrl(row._links?.html?.href, html);
 }
 
-function matchingPull(m: Record<string, any>, repo: string, number: number, reviewed: boolean, withReviews: boolean) {
+function matchingPull(m: Record<string, any>, repo: string, number: number, reviewed: boolean, requireRepo: boolean) {
   const { head, base } = m;
-  if ((reviewed || withReviews || base?.repo?.full_name !== undefined) && !matchesRepo(base?.repo, repo)) return false;
+  if ((reviewed || requireRepo || base?.repo?.full_name !== undefined) && !matchesRepo(base?.repo, repo)) return false;
   if (reviewed && head?.repo && (!matchesRepo(head.repo, repo) || !agrees(head.repo.id, base?.repo?.id))) return false;
   if ((reviewed || head?.sha !== undefined) && !oid.safeParse(head?.sha).success) return false;
   if (base?.sha !== undefined && !oid.safeParse(base.sha).success) return false;
@@ -97,6 +97,61 @@ const mergeability = z.object({
   return ["clean", "blocked", "behind", "unstable", "has_hooks", "draft"].includes(state ?? "");
 });
 
+const changedFile = readEvidence.extend({
+  filename: z.string().min(1), previous_filename: z.string().min(1).optional(),
+  status: z.string().min(1), additions: z.number().int().nonnegative(), deletions: z.number().int().nonnegative(),
+  patch: z.string().optional(),
+}).refine(f => f.status !== "renamed" || !!f.previous_filename);
+
+function filePins(m: any, repo: string, number: number) {
+  if (!readEvidence.safeParse(m).success || !matchingPull(m, repo, number, false, true) ||
+      !oid.safeParse(m.head?.sha).success || !oid.safeParse(m.base?.sha).success ||
+      !Number.isSafeInteger(m.base.repo.id) || m.base.repo.id <= 0 ||
+      !m.head.ref || !m.base.ref || !m.node_id || !consistentMerge(m) ||
+      !Number.isSafeInteger(m.changed_files) || m.changed_files < 0 || m.changed_files > 3000)
+    throw new ProxyError("http", "Missing PR pins or unsupported changed file count. Stop and report.");
+  return [m.node_id, m.state, m.merged, m.head.repo?.id, m.head.ref, m.head.sha,
+    m.base.repo.id, m.base.ref, m.base.sha, m.changed_files];
+}
+
+// A draft or fork can have unknown queue status and still have consistent file pins.
+function checkFileObservation(main: ProxyResponse, graph: ProxyResponse, target: string) {
+  const m = main.data as any;
+  const data = (graph.data as any)?.data;
+  const repo = data?.repository;
+  const p = repo?.pullRequest;
+  if (graph.status !== 200 || graph.served !== "upstream" || graph.link !== null ||
+      graph.source !== main.source || graph.evidenceIdentity !== main.evidenceIdentity ||
+      !readEvidence.safeParse(graph.data).success || !readEvidence.safeParse(data).success ||
+      !readEvidence.safeParse(repo).success || !readEvidence.safeParse(p).success ||
+      typeof repo.nameWithOwner !== "string" || repo.nameWithOwner.toLowerCase() !== target.toLowerCase() ||
+      repo.databaseId !== m.base.repo.id || p.id !== m.node_id || p.number !== m.number ||
+      p.state !== "OPEN" || p.merged !== false || p.mergedAt !== null || p.isDraft !== m.draft ||
+      p.headRepository?.databaseId !== m.head.repo?.id || p.headRefName !== m.head.ref ||
+      p.headRefOid !== m.head.sha || p.baseRefName !== m.base.ref || p.baseRefOid !== m.base.sha)
+    throw new ProxyError("http", "Conflicting or incomplete PR identity during file listing. Stop and report.");
+}
+
+function filePage(response: ProxyResponse, pg: number, size: number, repo: string, number: number, baseId: number, total: number) {
+  const last = Math.max(1, Math.ceil(total / size));
+  const collections = [`https://api.github.com/repos/${repo}/pulls/${number}/files`,
+    `https://api.github.com/repositories/${baseId}/pulls/${number}/files`];
+  const chain: { last?: number } = {};
+  const more = continuation(response.link, pg, chain, { maxPage: last, collection: { collections, perPage: size } });
+  const result = z.array(changedFile).safeParse(response.data);
+  if (!result.success || pg > last || response.link === "" || (pg > 1 && !response.link) ||
+      result.data.length !== Math.min(size, total - (pg - 1) * size) ||
+      new Set(result.data.map(f => f.filename)).size !== result.data.length ||
+      more !== (pg < last) || (chain.last !== undefined && chain.last !== last))
+    throw new ProxyError("http", "Incomplete or inconsistent PR file page. Stop and report.");
+  const files = result.data.map(({ filename, previous_filename, status, additions, deletions, patch }) => ({
+    filename, previous_filename, status, additions, deletions, patch: patch?.slice(0, 4000),
+    ...(patch && patch.length > 4000 ? { patch_truncated: true } : {}),
+  }));
+  return { files, files_pagination: { page: pg, per_page: size, next_page: more ? pg + 1 : null,
+    last_page: last, page_complete: true, complete: last === 1 } };
+}
+
 const reviewIdentity = readEvidence.extend({
   id: z.number().int().positive(), user: z.object({ login: z.string().regex(/^\S+$/) }), state: z.string().min(1),
   submitted_at: z.iso.datetime(), commit_id: oid,
@@ -114,7 +169,7 @@ function reviewPage(response: ProxyResponse, pg: number, size: number, repo: str
   if (typeof baseRepoId === "number" && Number.isSafeInteger(baseRepoId) && baseRepoId > 0)
     collections.push(`https://api.github.com/repositories/${baseRepoId}/pulls/${number}/reviews`);
   const chain: { last?: number } = {};
-  const more = continuation(response.link, pg, chain, { maxPage: Number.MAX_SAFE_INTEGER, reviews: { collections, perPage: size } });
+  const more = continuation(response.link, pg, chain, { maxPage: Number.MAX_SAFE_INTEGER, collection: { collections, perPage: size } });
   const consistent = response.data.every(v => reviewIdentity.safeParse(v).success &&
     matchesUrl(v.pull_request_url, pull) && matchesUrl(v._links?.pull_request?.href, pull) &&
     matchingLinks(v, collection + "/" + v.id, `https://github.com/${repo}/pull/${number}#pullrequestreview-${v.id}`));
@@ -191,13 +246,15 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
       "Get one pull request, including merged, merged_at, merge_commit_sha for a confirmed merge, auto_merge and merge_queue (state, position, estimated_time_to_merge, failing_check). " +
       "For reviewed queue operations set reviewed_queue=true. Only reviews may be included. Require mergeable=true for admission (false or null means stop) and the same queue_binding on every page, enqueue and dequeue. " +
       "Compare fresh merge_queue.queue_entry_id, merge_queue.queue_id and PR pins to the enqueue receipt. UNKNOWN means stop. " +
-      "Use include for files, commits, reviews, comments, threads or diff. Reviews include commit_id. " +
+      "Use include for files, commits, reviews, comments, threads or diff. Request files and diff separately. For files follow files_pagination.next_page from page 1 with unchanged pins and per_page. Verify distinct filenames against changed_files. Patch previews can be omitted (patches_omitted) or shortened (patch_truncated). Reviews include commit_id. " +
       "Read page 1 onward with fixed per_page and unchanged pins. Check reviews_pagination.page_complete and next_page. " +
       "complete means this response covers all reviews. A null has_more needs a matching earlier last_page. Stop on missing or conflicting evidence.",
       z.object({ repo: repoField, number: z.number().int(), include: z.array(z.enum(["files", "commits", "reviews", "comments", "threads", "diff"])).optional(),
         reviewed_queue: z.boolean().optional().describe("Use the explicitly mapped GitHub App installation and return queue_binding. Only reviews may be included."),
-        page: page.page.describe("Review page, starting at 1."), per_page: page.per_page.describe("Reviews per page, default 100.") }),
+        page: page.page.describe("Files and reviews page, starting at 1."), per_page: page.per_page.describe("Files and reviews per page, default 100.") }),
       async ({ repo, number, reviewed_queue, include, page: pg = 1, per_page = 100 }, ctx, c) => {
+        if (include?.includes("files") && include.includes("diff"))
+          throw new ProxyError("invalid", "Request files and diff separately. Raw diffs do not carry the file page pins.");
         if (reviewed_queue && (number <= 0 || include?.some(item => item !== "reviews")))
           throw new ProxyError("invalid", "Reviewed queue reads need a positive PR number and allow only reviews. Do not retry.");
         const queue = reviewed_queue ? queueGuard(c, ctx, null) : undefined;
@@ -209,6 +266,7 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
         if (main.link !== null || !readEvidence.safeParse(m).success)
           throw new ProxyError("http", "Incomplete pull request response. Stop and report. Do not retry.");
         const withReviews = !!include?.includes("reviews");
+        const pins = include?.includes("files") ? filePins(m, target, number) : undefined;
         if ((queue || withReviews || m.merged === true) && !matchingPull(m, target, number, !!queue, withReviews))
           throw new ProxyError("http", "Pull request target or head mismatch. Stop and report. Do not retry.");
         if (queue && !mergeability.safeParse(m).success)
@@ -238,6 +296,7 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
             const g = await proxy.graphql(c.ctx, { query: GET_PR_QUEUE_QUERY, variables: { owner, name, number, base: m.base?.ref },
               actions: ["read"], repo: target, fresh: true, queue });
             queue?.verified(g);
+            if (pins) checkFileObservation(main, g, target);
             const membership = verifiedQueue(main, g, target, number);
             if (queue && membership.state === "UNKNOWN")
               throw new ProxyError("http", "Missing or conflicting queue evidence. Stop and report. Do not retry.");
@@ -245,12 +304,26 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
             if (g.data && Object.hasOwn(g.data, "errors")) throw new ProxyError("http", "Partial queue response.");
           } catch (error) {
             // Preserve the basic PR view on failure, without starting more reads after a refusal.
-            if (queue || (error instanceof ProxyError && error.kind === "denied")) throw error;
+            if (queue || pins || (error instanceof ProxyError && error.kind === "denied")) throw error;
             const reason = error instanceof ProxyError && error.status ? "HTTP " + error.status : "Incomplete response";
             return clip({ ...out, merge_queue_error: reason + ". Stop and report. Do not retry." });
           }
         }
-        if (include?.includes("files")) out.files = ((await get(c, `${base}/files`, { per_page: 100 })).data as any[]).map((f) => ({ filename: f.filename, status: f.status, additions: f.additions, deletions: f.deletions, patch: f.patch?.slice(0, 4000) }));
+        if (pins) {
+          // The files endpoint is mutable. Check the same PR and source on both sides of this page.
+          const read = async (path: string, query?: Record<string, number>) => {
+            const r = await proxy.rest(c.ctx, { method: "GET", path, query, actions: ["read"], fresh: true });
+            if (r.status !== 200 || r.served !== "upstream" || r.source !== main.source || r.evidenceIdentity !== main.evidenceIdentity)
+              throw new ProxyError("http", "PR file source changed. Stop and report.");
+            return r;
+          };
+          const response = await read(base + "/files", { per_page, page: pg });
+          const batch = filePage(response, pg, per_page, target, number, m.base.repo.id, m.changed_files);
+          const after = await read(base);
+          if (after.link !== null || filePins(after.data, target, number).some((value, i) => value !== pins[i]))
+            throw new ProxyError("http", "PR changed during file listing. Stop and report.");
+          Object.assign(out, batch);
+        }
         if (withReviews) {
           const reviews = await proxy.rest(c.ctx, { method: "GET", path: `${base}/reviews`, actions: ["read"], fresh: true, queue,
             query: { per_page, page: pg } });
@@ -275,7 +348,16 @@ export function createToolRegistry(deps: ToolsDeps): NamedRegistry {
           const nodes = ((g.data as any)?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []) as any[];
           out.review_threads = nodes.map((t) => ({ id: t.id, resolved: t.isResolved, outdated: t.isOutdated, path: t.path, line: t.line, comments: t.comments?.nodes?.map((m: any) => ({ id: m.databaseId, user: m.author?.login, body: m.body })) }));
         }
-        if ((queue || withReviews) && JSON.stringify(out, null, 1).length > MAX_CHARS)
+        if (pins && JSON.stringify(out, null, 1).length > MAX_CHARS) {
+          // Keep the entire path inventory in preference to optional previews.
+          out.files = (out.files as ReturnType<typeof filePage>["files"]).map(({ patch, patch_truncated, ...file }) => file);
+          out.patches_omitted = true;
+          if (JSON.stringify(out, null, 1).length > MAX_CHARS && out.body) {
+            delete out.body;
+            out.body_omitted = true;
+          }
+        }
+        if ((queue || withReviews || pins) && JSON.stringify(out, null, 1).length > MAX_CHARS)
           throw new ProxyError("invalid", "Incomplete PR output. Use fewer includes or a smaller per_page. Do not credit a truncated page.");
         let text = clip(out) + served(main);
         if (include?.includes("diff")) text += `\n\n--- diff ---\n${clipText(String((await get(c, base, undefined, "application/vnd.github.diff")).data ?? ""))}`;

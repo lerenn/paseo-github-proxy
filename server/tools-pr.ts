@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { ProxyError } from "./proxy";
+import { readTree } from "./tree-page";
 import { reviewedQueue } from "./reviewed-queue";
 import { PR_STATE_QUERY, REQUIRES_QUEUE_QUERY, queueResult } from "./mergequeue";
 import { clip, clipText, encPath, issue, need, page, pagination, repoField, served, type Kit } from "./toolkit";
@@ -63,12 +64,13 @@ export function prTools(kit: Kit): AgentToolDefinition[] {
 
     tool(
       "github_contents",
-      "Read and change repository files without a local checkout. operation=read: a file (decoded text) or a directory listing at ref. operation=tree: every path of the repository at ref. operation=write: create or update a file (a commit on branch; pass sha of the existing file to update it). operation=delete: delete a file (sha required). operation=create_branch: create a branch from another branch or a SHA. Writes are checked as Write file / Create branch, which the policy may deny.",
+      "Read and change repository files without a local checkout. operation=read: a file (decoded text) or a directory listing at ref. operation=tree: list file paths at ref. While next_offset is non-null, call tree again with the same repo, ref=tree_sha and tree_offset=next_offset. Each page of a multi-page tree has truncated=true. Collect all total_paths in order. operation=write: create or update a file (a commit on branch; pass sha of the existing file to update it). operation=delete: delete a file (sha required). operation=create_branch: create a branch from another branch or a SHA. Writes are checked as Write file / Create branch, which the policy may deny.",
       z.object({
         operation: z.enum(["read", "tree", "write", "delete", "create_branch"]),
         repo: repoField,
         path: z.string().optional().describe("read/write/delete: the file or directory path (read: empty for the root)."),
         ref: z.string().optional().describe("read/tree: branch, tag or SHA. Default: the default branch."),
+        tree_offset: z.number().int().positive().safe().optional().describe("tree only: pass the previous next_offset with ref set to the returned tree_sha."),
         content: z.string().optional().describe("write: the new text of the file."),
         message: z.string().optional().describe("write/delete: the commit message."),
         branch: z.string().optional().describe("write/delete: the branch to commit to (default: the default branch). create_branch: the new branch name."),
@@ -77,6 +79,9 @@ export function prTools(kit: Kit): AgentToolDefinition[] {
       }),
       async (i, _ctx, c) => {
         const target = await c.repo(i.repo);
+        if (i.tree_offset !== undefined && (i.operation !== "tree" || !i.ref || !/^[0-9a-f]{40}$/.test(i.ref))) {
+          throw new ProxyError("invalid", "tree_offset requires operation=tree and the previous tree_sha as ref.");
+        }
         if (i.operation === "read") {
           const r = await get(c, `/repos/${target}/contents${contentPath(i.path)}`, { ref: i.ref });
           const d = r.data as any;
@@ -84,11 +89,7 @@ export function prTools(kit: Kit): AgentToolDefinition[] {
           const text = d.encoding === "base64" ? Buffer.from(String(d.content ?? ""), "base64").toString("utf8") : String(d.content ?? "");
           return clip({ path: d.path, sha: d.sha, size: d.size, type: d.type, ...(d.type === "file" && d.encoding !== "base64" ? { note: "Content is not inline (the file is too large). Use github_commits get with diff, or github_api." } : {}), content: clipText(text, 30_000) }) + served(r);
         }
-        if (i.operation === "tree") {
-          const r = await get(c, `/repos/${target}/git/trees/${encPath(i.ref ?? (await defaultBranch(c, target)))}`, { recursive: 1 });
-          const d = r.data as any;
-          return clip({ truncated: d.truncated, paths: (d.tree as any[]).filter((e) => e.type === "blob").map((e) => e.path) }) + served(r);
-        }
+        if (i.operation === "tree") return readTree(kit, c, target, i.ref, i.tree_offset ?? 0);
         if (i.operation === "write") {
           const body = { message: need(i.message, "message", "write"), content: base64(need(i.content, "content", "write")), ...(i.branch ? { branch: i.branch } : {}), ...(i.sha ? { sha: i.sha } : {}) };
           const r = await write(c, "PUT", `/repos/${target}/contents${contentPath(need(i.path, "path", "write"))}`, "write_file", body);
