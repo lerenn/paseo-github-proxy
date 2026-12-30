@@ -32,7 +32,7 @@ function requireRead(ok: unknown): asserts ok {
 }
 // Never request a URL from a response. Reconstruct the next request from fixed inputs.
 export function continuation(link: string | null, page: number, chain: { last?: number },
-  limits: { maxPage: number; reviews?: { collections: readonly string[]; perPage: number } } = { maxPage: 30 }): boolean {
+  limits: { maxPage: number; collection?: { collections: readonly string[]; perPage: number } } = { maxPage: 30 }): boolean {
   if (!link) {
     requireRead(chain.last === undefined || chain.last === page);
     return false;
@@ -45,9 +45,9 @@ export function continuation(link: string | null, page: number, chain: { last?: 
     const url = new URL(match[1]);
     const pages = url.searchParams.getAll("page");
     requireRead(pages.length === 1 && /^[1-9]\d*$/.test(pages[0]) && Number.isSafeInteger(+pages[0]));
-    if (limits.reviews) {
+    if (limits.collection) {
       // Check the original link, including last. URL parsing alone normalizes path segments.
-      const { collections, perPage } = limits.reviews;
+      const { collections, perPage } = limits.collection;
       const pg = "page=" + pages[0], size = "per_page=" + perPage;
       requireRead(collections.some(collection =>
         matchesUrl(match[1], collection + "?" + pg + "&" + size) ||

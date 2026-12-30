@@ -113,12 +113,161 @@ describe("commits and contents", () => {
   });
 
   it("reads a file and a directory, decoding base64", async () => {
-    const t = make({}, [{ body: { type: "file", path: "a.md", sha: "s", size: 2, encoding: "base64", content: Buffer.from("hi").toString("base64") } }, { body: [{ name: "a.md", path: "a.md", type: "file", size: 2, sha: "s" }] }, { body: { default_branch: "main" } }, { body: { truncated: false, tree: [{ type: "blob", path: "a.md" }, { type: "tree", path: "d" }] } }]);
+    const t = make({}, [{ body: { type: "file", path: "a.md", sha: "s", size: 2, encoding: "base64", content: Buffer.from("hi").toString("base64") } }, { body: [{ name: "a.md", path: "a.md", type: "file", size: 2, sha: "s" }] }, { body: { default_branch: "main" } }, { body: { sha: "a".repeat(40), truncated: false, tree: [{ type: "blob", path: "a.md" }, { type: "tree", path: "d" }] } }]);
     expect((await t.run("github_contents", { operation: "read", path: "a.md", ref: "main" })).text).toContain('"content": "hi"');
     expect(t.calls[0]!.url).toBe(`${R}/contents/a.md?ref=main`);
     expect((await t.run("github_contents", { operation: "read" })).text).toContain('"type": "file"');
     expect((await t.run("github_contents", { operation: "tree" })).text).toContain('"a.md"');
     expect(t.calls[3]!.url).toBe(`${R}/git/trees/main?recursive=1`);
+  });
+
+  it("pages a large recursive tree at its immutable tree SHA without splitting or losing a path", async () => {
+    const sha = "a".repeat(40);
+    const paths = Array.from({ length: 2800 }, (_, i) => `src/${i}/"quoted"\\\n${"目录🌱".repeat(4)}.ts`);
+    const body = { sha, truncated: false, tree: [
+      { type: "tree", path: "src" }, ...paths.map(path => ({ type: "blob", path })),
+      { type: "commit", path: "submodule" },
+    ] };
+    const t = make({}, Array(20).fill({ body }));
+    const found: string[] = [];
+    let pages = 0;
+    for (;;) {
+      const result = await t.run("github_contents", { operation: "tree",
+        ...(pages ? { ref: sha, tree_offset: found.length } : { ref: "main" }) });
+      expect(result.isError).toBeUndefined();
+      expect(result.text!.length).toBeLessThanOrEqual(40_000);
+      const page = JSON.parse(result.text!);
+      expect(page).toMatchObject({ tree_sha: sha, offset: found.length, total_paths: paths.length, truncated: true });
+      expect(page.paths.length).toBeGreaterThan(0);
+      found.push(...page.paths);
+      pages++;
+      if (page.next_offset === null) break;
+      expect(page.next_offset).toBe(found.length);
+      expect(pages).toBeLessThan(20);
+    }
+    expect(pages).toBeGreaterThan(2);
+    expect(found).toEqual(paths);
+    expect(t.calls[0]!.url).toBe(`${R}/git/trees/main?recursive=1`);
+    expect(t.calls[1]!.url).toBe(`${R}/git/trees/${sha}?recursive=1`);
+    expect(t.calls.every(c => c.method === "GET")).toBe(true);
+  });
+
+  it("recovers every path when the old formatter would have dropped 112089 characters", async () => {
+    const sha = "1".repeat(40);
+    const paths = Array.from({ length: 2000 }, (_, i) => `src/${i}/${"x".repeat(55)}.ts`);
+    const old = () => JSON.stringify({ truncated: false, paths }, null, 1);
+    paths[0] += "p".repeat(152089 - old().length);
+    expect(old().length).toBe(152089);
+    const body = { sha, truncated: false, tree: paths.map(path => ({ type: "blob", path })) };
+    const t = make({}, Array(6).fill({ body }));
+    const actual: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const result = await t.run("github_contents", { operation: "tree", ref: sha,
+        ...(i ? { tree_offset: actual.length } : {}) });
+      const page = JSON.parse(result.text!);
+      actual.push(...page.paths);
+      if (page.next_offset === null) break;
+      expect(page.next_offset).toBe(actual.length);
+    }
+    expect(actual).toEqual(paths);
+  });
+
+  it("never treats a stale cached page as current or skips repository policy for a continuation", async () => {
+    const t = make({});
+    const input = { operation: "tree", ref: "d".repeat(40), tree_offset: 1 };
+    expect((await t.run("github_contents", { ...input, repo: "unlisted/repo" })).isError).toBe(true);
+    expect(t.calls).toHaveLength(0);
+    vi.spyOn(t.proxy, "rest").mockResolvedValueOnce({
+      served: "stale", data: { sha: input.ref, truncated: false, tree: ["x", "y"].map(path => ({ type: "blob", path })) },
+    } as Awaited<ReturnType<GithubProxy["rest"]>>);
+    const result = await t.run("github_contents", input);
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("stale");
+  });
+
+  it("counts the final null offset and carries a whole path to the next page", async () => {
+    const sha = "a".repeat(40);
+    const paths = Array.from({ length: 200 }, (_, i) => String(i).padStart(3, "0") + "x".repeat(i < 7 ? 203 : 193));
+    const body = { sha, truncated: false, tree: paths.map(path => ({ type: "blob", path })) };
+    const t = make({}, [{ body }, { body }]);
+    const first = await t.run("github_contents", { operation: "tree", ref: "main" });
+    expect(first.text!.length).toBeLessThanOrEqual(40_000);
+    const page = JSON.parse(first.text!);
+    expect(page.next_offset).toBe(199);
+    const last = await t.run("github_contents", { operation: "tree", ref: page.tree_sha, tree_offset: page.next_offset });
+    expect([...page.paths, ...JSON.parse(last.text!).paths]).toEqual(paths);
+  });
+
+  it("checks duplicate paths across the entire tree and preserves case-sensitive names", async () => {
+    const body = { sha: "1".repeat(40), truncated: false, tree: ["A", "a"].map(path => ({ path, type: "blob" })) };
+    const t = make({}, [{ body }, { body: { ...body, tree: [...body.tree, body.tree[0]] } }]);
+    const call = () => t.run("github_contents", { operation: "tree", ref: "main" });
+    expect(JSON.parse((await call()).text!).paths).toEqual(["A", "a"]);
+    expect((await call()).isError).toBe(true);
+  });
+
+  it("rejects ambiguous JSON, stale headers and partial responses on both tree reads", async () => {
+    const body = { default_branch: "main", sha: "c".repeat(40), truncated: false, tree: [] };
+    const replies: Reply[] = [
+      { body, status: 206 }, { body, headers: { "content-range": "items 0-0/2" } },
+      { body, headers: { age: "300" } }, { body, headers: { warning: "110 stale" } },
+      { body: { ...body, partial: true } }, { raw: '{"truncated":true,' + JSON.stringify(body).slice(1) },
+    ];
+    for (const reply of replies) {
+      for (const ref of [undefined, "main"]) {
+        const t = make({}, [reply, { body }]);
+        expect((await t.run("github_contents", { operation: "tree", ref })).isError).toBe(true);
+        expect(t.calls).toHaveLength(1);
+      }
+    }
+  });
+
+  it.each([{ default_branch: "not..valid" }, { default_branch: "main", full_name: "other/name" }])(
+    "stops before the tree on mismatched or invalid default branch metadata %#", async body => {
+      const t = make({}, [{ body }]);
+      expect((await t.run("github_contents", { operation: "tree" })).isError).toBe(true);
+      expect(t.calls).toHaveLength(1);
+    });
+
+  it("stops at a rate-limited default branch instead of reusing a cached value", async () => {
+    const t = make({ cacheTtlSeconds: 60 }, [{ body: { default_branch: "old" } },
+      { status: 429, headers: { "retry-after": "0" } }]);
+    await t.run("github_repo_info", {});
+    const result = await t.run("github_contents", { operation: "tree" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/rate limit/i);
+    expect(t.calls.map(c => c.url)).toEqual([R, R]);
+  });
+
+  it("returns an explicit complete empty tree", async () => {
+    const sha = "b".repeat(40);
+    const t = make({}, [{ body: { sha, truncated: false, tree: [] } }]);
+    const result = await t.run("github_contents", { operation: "tree", ref: "main" });
+    expect(JSON.parse(result.text!)).toEqual({ tree_sha: sha, offset: 0, total_paths: 0, paths: [], truncated: false, next_offset: null });
+  });
+
+  it.each([
+    { truncated: true }, { truncated: null }, { incomplete: true }, { sha: "" }, { tree: null },
+    { tree: [{ type: "blob" }] }, { tree: [{ type: "unknown", path: "x" }] },
+    { tree: [{ type: "blob", path: "a".repeat(40_000) }] },
+  ])("rejects incomplete or unrepresentable trees %#", async overrides => {
+    const t = make({}, [{ body: { sha: "c".repeat(40), tree: [], truncated: false, ...overrides } }]);
+    const result = await t.run("github_contents", { operation: "tree", ref: "main" });
+    expect(result.isError).toBe(true);
+    expect(result.text).not.toContain('"paths"');
+    expect(t.calls).toHaveLength(1);
+  });
+
+  it("rejects unpinned continuation before a read, and rejects drift and past-end offsets", async () => {
+    const sha = "d".repeat(40);
+    const body = { sha, truncated: false, tree: [{ type: "blob", path: "x" }, { type: "blob", path: "y" }] };
+    const t = make({}, [{ body }, { body }]);
+    const next = { operation: "tree", tree_offset: 1 };
+    expect((await t.run("github_contents", next)).isError).toBe(true);
+    expect((await t.run("github_contents", { ...next, ref: "main" })).isError).toBe(true);
+    expect(t.calls).toHaveLength(0);
+    expect((await t.run("github_contents", { ...next, ref: "e".repeat(40) })).isError).toBe(true);
+    expect((await t.run("github_contents", { ...next, ref: sha, tree_offset: 2 })).isError).toBe(true);
   });
 
   it("writes, deletes and branches with the declared actions", async () => {
@@ -295,6 +444,95 @@ describe("issues and pull requests", () => {
     state: "APPROVED", submitted_at: "2026-12-29T01:00:00Z", body: "ok" });
   const readReviews = { number: 7, include: ["reviews"] };
   const reviewLink = (page: number, rel: string) => '<' + R + '/pulls/7/reviews?per_page=2&page=' + page + '>; rel="' + rel + '"';
+
+  const filesInput = { number: 7, include: ["files"] };
+  const changed = (i: number) => ({ filename: `src/${i}.ts`, status: "modified", additions: 1, deletions: 1, patch: "+".repeat(4000) });
+  const prFiles = (changed_files: number) => ({ ...rest, changed_files });
+
+  it("refuses to combine raw diffs with file inventory before reading anything", async () => {
+    const t = make({});
+    const result = await t.run("github_get_pr", { number: 7, include: ["diff", "files"] });
+    expect(result.isError).toBe(true);
+    expect(t.calls).toHaveLength(0);
+  });
+
+  it.each([
+    { headRefOid: base }, { baseRefOid: sha }, { headRefName: "another" }, { baseRefName: "topic" },
+    { id: "other" }, { number: 8 }, { headRepository: { databaseId: 99 } }, { state: "CLOSED" },
+  ])("stops on conflicting PR pins before requesting file page %#", async conflict => {
+    const t = make({}, [{ body: prFiles(1) }, { body: graph(conflict) }]);
+    expect((await t.run("github_get_pr", filesInput)).isError).toBe(true);
+    expect(t.calls).toHaveLength(2);
+  });
+
+  it("can read a draft fork's files without treating its queue as known", async () => {
+    const main = { body: { ...prFiles(1), draft: true, head: { ...rest.head, repo: { id: 99, full_name: "fork/web" } } } };
+    const t = make({}, [main, { body: graph({ isDraft: true, headRepository: { databaseId: 99 } }) }, { body: [changed(1)] }, main]);
+    const result = await t.run("github_get_pr", filesInput);
+    expect(JSON.parse(result.text!)).toMatchObject({ merge_queue: { state: "UNKNOWN" }, files_pagination: { complete: true } });
+  });
+
+  it("preserves complete changed paths, including both ends of a rename, when patches exceed the tool budget", async () => {
+    const files = Array.from({ length: 11 }, (_, i) => changed(i));
+    Object.assign(files[10], { status: "renamed", previous_filename: "old.ts" });
+    const main = { body: prFiles(files.length) };
+    const t = make({}, [main, { body: graph() }, { body: files }, main]);
+    const result = await t.run("github_get_pr", filesInput);
+    expect(result.isError).toBeUndefined();
+    expect(result.text!.length).toBeLessThanOrEqual(40_000);
+    const page = JSON.parse(result.text!);
+    expect(page).toMatchObject({ patches_omitted: true, head_sha: sha, base_sha: base, changed_files: 11,
+      files_pagination: { complete: true, page_complete: true, next_page: null } });
+    expect(page.files).toEqual(files.map(({ patch, ...file }) => file));
+    expect(t.calls[2].url).toBe(R + "/pulls/7/files?per_page=100&page=1");
+    expect(t.calls[3].url).toBe(R + "/pulls/7");
+  });
+
+  it("marks an omitted oversized PR body and never clips a page of filenames", async () => {
+    const main = { body: { ...prFiles(1), body: "x".repeat(45000) } };
+    const t = make({}, [main, { body: graph() }, { body: [changed(1)] }, main]);
+    const page = JSON.parse((await t.run("github_get_pr", filesInput)).text!);
+    expect(page.body).toBeUndefined();
+    expect(page).toMatchObject({ body_omitted: true, files: [{ filename: "src/1.ts" }] });
+    const large = make({}, [main, { body: graph() }, { body: [{ ...changed(1), filename: "x".repeat(40000) }] }, main]);
+    expect((await large.run("github_get_pr", filesInput)).isError).toBe(true);
+  });
+
+  it("stops a denied file read without making the final pin request", async () => {
+    const t = make({}, [{ body: prFiles(1) }, { body: graph() }, { status: 403 }]);
+    expect((await t.run("github_get_pr", filesInput)).isError).toBe(true);
+    expect(t.calls).toHaveLength(3);
+  });
+
+  it("uses explicit file pages and the declared total, and marks shortened patch previews", async () => {
+    const link = (n: number, rel: string) => `<https://api.github.com/repositories/42/pulls/7/files?page=${n}&per_page=1>; rel="${rel}"`;
+    const main = { body: prFiles(2) };
+    const t = make({}, [main, { body: graph() }, { body: [changed(1)], headers: { link: link(2, "next") } }, main,
+      main, { body: graph() }, { body: [{ ...changed(2), patch: "x".repeat(4100) }], headers: { link: link(1, "prev") } }, main]);
+    const read = async (page: number) => JSON.parse((await t.run("github_get_pr", { ...filesInput, page, per_page: 1 })).text!);
+    const first = await read(1);
+    expect(first.files[0]).toEqual(changed(1));
+    expect(first.files_pagination).toMatchObject({ page: 1, per_page: 1, complete: false, next_page: 2, page_complete: true });
+    const second = await read(2);
+    expect(second.files[0]).toMatchObject({ filename: "src/2.ts", patch_truncated: true, patch: "x".repeat(4000) });
+    expect(second.files_pagination).toMatchObject({ page: 2, complete: false, next_page: null, page_complete: true });
+    expect(t.calls[6].url).toBe(R + "/pulls/7/files?per_page=1&page=2");
+  });
+
+  it.each([
+    { total: 2, files: [changed(0)] },
+    { total: 2, files: [changed(0), changed(0)] },
+    { total: 1, files: [{ ...changed(0), status: "renamed" }] },
+    { total: 1, files: [{ ...changed(0), partial: true }] },
+    { total: 1, files: [changed(0)], link: reviewLink(2, "next") },
+    { total: 1, files: [changed(0)], after: { head: { ...rest.head, sha: "c".repeat(40) } } },
+    { total: 1, files: [changed(0)], after: { base: { ...rest.base, sha: "c".repeat(40) } } },
+    { total: 1, files: [changed(0)], after: { changed_files: 2 } },
+  ])("rejects incomplete or conflicting changed paths %#", async ({ total, files, link, after }) => {
+    const t = make({}, [{ body: prFiles(total) }, { body: graph() }, { body: files, headers: link ? { link } : {} },
+      { body: { ...prFiles(total), ...after } }]);
+    expect((await t.run("github_get_pr", filesInput)).isError).toBe(true);
+  });
 
   it("stops a denied queue read before includes and refuses a partial REST pin", async () => {
     const t = make({}, [{ body: rest }, { status: 403 }]);

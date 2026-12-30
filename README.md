@@ -133,7 +133,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_list_branches` | List branches. | `read` |
 | `github_delete_branch` | Delete a branch. | `delete_branch` |
 | `github_list_prs` | List pull requests. | `read` |
-| `github_get_pr` | One pull request with merged, auto_merge and verified merge_queue state. Include files, commits, paged reviews with commit IDs, comments, threads or the raw diff. [Reviewed queue reads](#reviewed-merge-queue) allow reviews only. | `read` |
+| `github_get_pr` | One pull request with merged, auto_merge and verified merge_queue state. Include paged files, commits, paged reviews with commit IDs, comments, threads or the raw diff. Request files and diff separately. For files, follow files_pagination.next_page from page 1 with fixed per_page and unchanged head and base pins. Match the distinct filenames to changed_files. A large response may omit patch previews or the PR body (patches_omitted, body_omitted). Shortened previews carry patch_truncated. [Reviewed queue reads](#reviewed-merge-queue) allow reviews only. | `read` |
 | `github_create_pr` | Open a pull request. | `create_pr` |
 | `github_update_pr` | Edit, close or reopen a pull request. | `update_pr` |
 | `github_pr_manage` | [Enqueue a reviewed head or roll it back](#reviewed-merge-queue), manage auto-merge, mark ready or draft, update the branch, request reviewers, reply or resolve review threads. | read and merge for enqueue/dequeue. Other operations use update_pr, merge, comment or review |
@@ -148,7 +148,7 @@ Related operations are grouped behind one tool with an `operation` input (for ex
 | `github_checks` | Check runs and commit status of a ref or pull request. | `read` |
 | `github_commits` | List commits, get one (files or raw diff), compare two refs. | `read` |
 | `github_publish_commit` | [Publish a reviewed commit](docs/reviewed-publication.md) from a private workspace export to an absent topic or advance an open same-repository PR from its exact reviewed head. Status reads the receipt. | read, generic_api_read, plus write_file, create_branch and generic_api_write for publication. PR updates also require update_pr |
-| `github_contents` | Read a file or directory, list the tree; write or delete a file (a commit); create a branch. | read, write_file or create_branch, by operation |
+| `github_contents` | Read files and directories, list file paths in pages, write or delete files, or create a branch. For tree pages, keep the same repo and pass tree_sha as ref and next_offset as tree_offset until next_offset is null. Each page is marked truncated when the tree spans multiple pages. Check the combined count against total_paths. | read, write_file or create_branch, by operation |
 | `github_search` | Search issues, PRs, code, repos or commits. Needs a repo, org or user scope. | `read` |
 | `github_releases` | List, get, create, edit, delete releases; delete an asset. | read or manage_release, by operation |
 | `github_actions` | Workflows, runs, jobs, the end of job logs, artifacts and caches; re-run, cancel, dispatch, enable, disable, delete. | read or manage_actions, by operation |
